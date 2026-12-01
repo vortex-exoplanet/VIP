@@ -106,10 +106,11 @@ def ipca(*all_args: List, **all_kwargs: dict):
     The first reported usage of IPCA is in [PAI18], although the algorithm
     implementation here was presented in [PAI21] for ADI and [JUI24] for ARDI.
 
-    The same parameters as pca() can be provided, except 'batch'. There are
-    additional parameters related to the iterative algorithm, such as the
-    number of iterations (nit) and the threshold (thr) used for the
-    identification of significant signals.
+    The same parameters as for ``pca`` can be provided (see "PCA parameters"
+    below), except 'batch'. There are additional parameters related to the
+    iterative algorithm (see "IPCA parameters" below), such as the number of
+    iterations (nit) and the threshold (thr) used for the identification of
+    significant signals.
 
     Note: IPCA can only be used in ADI, RDI, ARDI, R+ADI or R+ARDI modes.
 
@@ -122,32 +123,36 @@ def ipca(*all_args: List, **all_kwargs: dict):
 
     Parameters
     ----------
-    cube : str or numpy ndarray, 3d or 4d
-        Input cube (ADI).
+    all_args: list, optional
+        Positional arguments for the IPCA algorithm. Full list of parameters
+        below, in the order in which positional arguments are interpreted.
+    all_kwargs: dictionary, optional
+        Mix of keyword arguments that can initialize an IPCA_Params and the
+        optional 'rot_options' dictionary (with keyword values ``border_mode``,
+        ``mask_val``, ``edge_blend``, ``interp_zeros``, ``ker``; see docstring
+        of ``vip_hci.preproc.frame_rotate``). Can also contain an IPCA_Params
+        dictionary named `algo_params`.
+
+    PCA parameters
+    --------------
+    These parameters are inherited from PCA_Params and are passed to ``pca``
+    at each iteration (see also the docstring of ``vip_hci.psfsub.pca``).
+    IPCA currently only supports 3D input cubes: parameters only relevant to
+    4D (IFS) cubes are flagged with [4D cube] and only listed for completeness.
+
+    cube : numpy ndarray, 3d
+        Input cube (ADI sequence).
     angle_list : numpy ndarray, 1d
-        Corresponding parallactic angle for each frame.
+        Vector of derotation angles to align North up in your images.
     cube_ref : numpy ndarray, 3d, optional
-        Reference library cube. For Reference Star Differential Imaging.
+        Reference library cube for Reference Star Differential Imaging. Must be
+        provided if ``strategy`` is 'RDI', 'ARDI', 'RADI' or 'RARDI'.
     scale_list : numpy ndarray, 1d, optional
-        Scaling factors in case of IFS data (ADI+mSDI cube). Usually, the
-        scaling factors are the central channel wavelength divided by the
-        shortest wavelength in the cube (more thorough approaches can be used
-        to get the scaling factors). This scaling factors are used to re-scale
-        the spectral channels and align the speckles.
-    mode: str or None, opt {'Christiaens24','Juillard23'}
-        Whether to run IPCA with fixed (mode=None) or incremental number of PCs
-        (mode != None) as the iterations progress.
-        - If None: runs with provided value of ``ncomp`` for ``nit`` iterations,
-        and considering threshold ``thr``.
-        - If 'Juillard23': Exact implementation from Juillard et al. 2023 using
-        Torch. Runs incrementally with n_PCs=1,...,``ncomp``, and
-        ``nit`` times for each n_PCs value (i.e. outer loop on n_PCs, inner loop
-        on ``nit``). This method works exclusively with Torch (making it faster)
-        but has no additional options for the extraction of circumstellar signal
-        at each iteration (all signals > 0 are considered). Installation of the
-        GreeDS package is required for this option.
-        - If 'Christiaens24': Same as 'Juillard23' but not in Torch, and with
-        the extra parameters ``thr`` and ``ncomp_step`` available.
+        [4D cube] Scaling factors used to re-scale the spectral channels and
+        align the speckles in case of IFS data (ADI+mSDI cube). Usually, the
+        scaling factors are the last channel wavelength divided by the other
+        wavelengths in the cube (more thorough approaches can be used to get
+        the scaling factors, e.g. with ``vip_hci.preproc.find_scal_vector``).
     ncomp : int or tuple/list of 2 or 3 int, optional
         How many PCs are used as a lower-dimensional subspace to project the
         target frames.
@@ -168,7 +173,7 @@ def ipca(*all_args: List, **all_kwargs: dict):
             * strategy in {'RADI' , 'RARDI'} and ``mask_rdi`` is provided: an
             int or a tuple/list of 3 int can be provided. In the latter case,
             the first value is used for PCA-data imputation at the first
-            iteration, the second for IPCA-RDI，and the third for IPCA-ADI for
+            iteration, the second for IPCA-RDI, and the third for IPCA-ADI for
             the remaining iterations after the former converged.
 
          - if mode is not None:
@@ -176,6 +181,184 @@ def ipca(*all_args: List, **all_kwargs: dict):
              components to be tested. The first ncomp will be ``ncomp_start``
              and the increment will be ``ncomp_step``.
 
+    svd_mode : Enum, see `vip_hci.config.paramenum.SvdMode`
+        Switch for the SVD method/library to be used.
+
+        ``lapack``: uses the LAPACK linear algebra library through Numpy
+        and it is the most conventional way of computing the SVD
+        (deterministic result computed on CPU).
+
+        ``arpack``: uses the ARPACK Fortran libraries accessible through
+        Scipy (computation on CPU).
+
+        ``eigen``: computes the singular vectors through the
+        eigendecomposition of the covariance M.M' (computation on CPU).
+
+        ``randsvd``: uses the randomized_svd algorithm implemented in
+        Sklearn (computation on CPU).
+
+        ``cupy``: uses the Cupy library for GPU computation of the SVD as in
+        the LAPACK version.
+
+        ``eigencupy``: offers the same method as with the ``eigen`` option
+        but on GPU (through Cupy).
+
+        ``randcupy``: is an adaptation of the randomized_svd algorithm,
+        where all the computations are done on a GPU (through Cupy).
+
+        ``pytorch``: uses the Pytorch library for GPU computation of the SVD.
+
+        ``eigenpytorch``: offers the same method as with the ``eigen``
+        option but on GPU (through Pytorch).
+
+        ``randpytorch``: is an adaptation of the randomized_svd algorithm,
+        where all the linear algebra computations are done on a GPU
+        (through Pytorch).
+
+    scaling : Enum, see `vip_hci.config.paramenum.Scaling`
+        Pixel-wise scaling mode using ``sklearn.preprocessing.scale``
+        function. If set to None, the input matrix is left untouched. Otherwise:
+
+        ``temp-mean``: temporal px-wise mean is subtracted.
+
+        ``spat-mean``: spatial mean is subtracted.
+
+        ``temp-standard``: temporal mean centering plus scaling pixel values
+        to unit variance. HIGHLY RECOMMENDED FOR ASDI AND RDI CASES!
+
+        ``spat-standard``: spatial mean centering plus scaling pixel values
+        to unit variance.
+
+    mask_center_px : None or int
+        If None, no masking is done. If an integer > 1 then this value is the
+        radius of the circular mask. The mask is also excluded from the
+        identification of significant signals, and applied to all final
+        images.
+    source_xy : tuple of int, optional
+        For ADI-PCA, this triggers a frame rejection in the PCA library, with
+        ``source_xy`` as the coordinates X,Y of the center of the annulus where
+        the PA criterion is estimated.
+    delta_rot : int, optional
+        [source_xy is not None] Factor for tuning the parallactic angle
+        threshold, expressed in FWHM. Default is 1 (excludes 1xFWHM on each
+        side of the considered frame).
+    fwhm : float, optional
+        Known size of the FWHM in pixels to be used. Default value is 4.
+    adimsdi : Enum, see `vip_hci.config.paramenum.Adimsdi`
+        [4D cube] Changes the way the 4d cubes (ADI+mSDI) are processed.
+        Basically it determines whether a single or double pass PCA is going to
+        be computed.
+    crop_ifs: bool, optional
+        [4D cube, adimsdi='single'] If True cube is cropped at the moment of
+        frame rescaling in wavelength. This is recommended for large FOVs such
+        as the one of SPHERE, but can remove significant amount of information
+        close to the edge of small FOVs (e.g. SINFONI).
+    imlib : Enum, see `vip_hci.config.paramenum.Imlib`
+        See the documentation of ``vip_hci.preproc.frame_rotate``. Also used
+        by IPCA to rotate the estimated circumstellar signals at each iteration.
+    imlib2 : Enum, see `vip_hci.config.paramenum.Imlib`
+        [4D cube] See the documentation of
+        ``vip_hci.preproc.cube_rescaling_wavelengths``.
+    interpolation : Enum, see `vip_hci.config.paramenum.Interpolation`
+        See the documentation of the ``vip_hci.preproc.frame_rotate`` function.
+    collapse : Enum, see `vip_hci.config.paramenum.Collapse`
+        Sets how temporal residual frames should be combined to produce an
+        ADI image.
+    collapse_ifs : Enum, see `vip_hci.config.paramenum.Collapse`
+        [4D cube] Sets how spectral residual frames should be combined to
+        produce an mSDI image.
+    ifs_collapse_range: str 'all' or tuple of 2 int
+        [4D cube] If a tuple, it should contain the first and last channels
+        where the mSDI residual channels will be collapsed (by default collapses
+        all channels).
+    smooth: float or None, optional
+        Gaussian kernel size to use to smooth the images obtained by ``pca``.
+        None by default (no smoothing). For the smoothing applied at each IPCA
+        iteration before identifying significant signals, see ``smooth_ker``.
+    smooth_first_pass: float or None, optional
+        [4D cube, adimsdi='double'] For 4D cubes with requested PCA-SADI
+        processing in 2 steps, the Gaussian kernel size to use to smooth the
+        images of the first pass before performing the second pass. None by
+        default (no smoothing).
+    mask_rdi: tuple of two numpy arrays or one single 2d numpy array, opt
+        If provided, binary mask(s) used to perform PCA with data imputation
+        at the first iteration only, in order to obtain the first estimate of
+        the circumstellar signals. If two masks are provided, they will be
+        considered as the anchor and boat regions, respectively, following the
+        naming in [REN23]. If only one mask is provided, it will be used as the
+        anchor, and the boat images will not be masked (i.e., full frames used).
+        Requires ``cube_ref`` for strategies involving RDI, and is not
+        compatible with ``mode`` not None.
+    ref_strategy: str, opt {'RDI', 'ARDI', 'RSDI', 'ARSDI'}
+        [cube_ref is not None] Strategy adopted by ``pca`` when a reference cube
+        is provided. For IPCA, it is recommended to leave the default value
+        ('RDI') and to set the IPCA strategy with ``strategy`` instead (for
+        'ARDI', the combined PCA library is already built by IPCA).
+    check_memory : bool, optional
+        If True, it checks that the input cube is smaller than the available
+        system memory.
+    batch : None, int or float, optional
+        Triggers incremental PCA in ``pca``. Not compatible with IPCA: should be
+        left to None.
+    nproc : None or int, optional
+        Number of processes for parallel computing. If None the number of
+        processes will be set to (cpu_count()/2). Defaults to ``nproc=1``.
+    full_output: bool, optional
+        Whether to return the final image only or with other intermediate
+        arrays (see Returns). Note that ``pca`` is always called internally with
+        ``full_output=True``.
+    verbose : bool, optional
+        If True prints intermediate info and timing. Note that ``pca`` is always
+        called internally with ``verbose=False``.
+    weights: 1d numpy array or list, optional
+        Weights to be applied for a weighted mean. Need to be provided if
+        collapse mode is 'wmean'.
+    left_eigv : bool, optional
+        Whether to use rather left or right singularvectors.
+        This mode is not compatible with 'mask_rdi' and 'batch'.
+    min_frames_pca : int, optional
+        Minimum number of frames required in the PCA library. An error is raised
+        if less than such number of frames can be found.
+    max_frames_pca : int or None, optional
+        [source_xy is not None] Maximum number of frames to keep in the PCA
+        library after the frame rejection based on the parallactic angle
+        threshold. If None, all frames satisfying the threshold are used.
+    cube_sig: numpy ndarray, opt
+        Cube with estimate of significant authentic signals, subtracted before
+        projecting considering the science cube as reference cube. In IPCA, it
+        is computed and updated automatically at each iteration, hence it
+        should be left to None.
+    med_of_npcs: bool, opt
+        [ncomp is tuple or list in ``pca``] Whether to consider the median image
+        of the list of images obtained with a list or tuple of ncomp values. Not
+        relevant for IPCA, since ``pca`` is called with a single ncomp value at
+        each iteration.
+
+    IPCA parameters
+    ---------------
+    These parameters are specific to the iterative algorithm.
+
+    mode: str or None, opt {'Christiaens24','Juillard23'}
+        Whether to run IPCA with fixed (mode=None) or incremental number of PCs
+        (mode != None) as the iterations progress.
+        - If None: runs with provided value of ``ncomp`` for ``nit`` iterations,
+        and considering threshold ``thr``.
+        - If 'Juillard23': Exact implementation from Juillard et al. 2023 using
+        Torch. Runs incrementally with n_PCs=1,...,``ncomp``, and
+        ``nit`` times for each n_PCs value (i.e. outer loop on n_PCs, inner loop
+        on ``nit``). This method works exclusively with Torch (making it faster)
+        but has no additional options for the extraction of circumstellar signal
+        at each iteration (all signals > 0 are considered). Installation of the
+        GreeDS package is required for this option.
+        - If 'Christiaens24': Same as 'Juillard23' but not in Torch, and with
+        the extra parameters ``thr`` and ``ncomp_step`` available.
+    strategy: str {'ADI, 'RDI', 'ARDI', 'RADI', 'RARDI''}, opt
+        Whether to do iterative ADI only ('ADI'), iterative RDI only ('RDI'),
+        iterative ADI and RDI together ('ARDI', i.e. with a combined PCA
+        library), iterative RDI followed by iterative ADI consecutively
+        ('RADI'), or iterative RDI followed by iterative ARDI consecutively
+        ('RARDI'). A reference cube `cube_ref` must be provided for 'RDI',
+        'ARDI', 'RADI' and 'RARDI'.
     ncomp_start: int, opt
         For incremental versions of iterative PCA (i.e. if mode is 'Juillard23'
         or 'Christiaens24'), this is the number of principal components at the
@@ -192,13 +375,6 @@ def ipca(*all_args: List, **all_kwargs: dict):
         - if mode is 'Juillard23', or 'Christiaens24':
             iterations per tested ncomp.
 
-    strategy: str {'ADI, 'RDI', 'ARDI', 'RADI', 'RARDI''}, opt
-        Whether to do iterative ADI only ('ADI'), iterative RDI only ('RDI'),
-        iterative ADI and RDI together ('ARDI', i.e. with a combined PCA
-        library), iterative RDI followed by iterative ADI consecutively
-        ('RADI'), or iterative RDI followed by iterative ARDI consecutively
-        ('RARDI'). A reference cube `cube_ref` must be provided for 'RDI',
-        'ARDI', 'RADI' and 'RARDI'.
     thr: float or 'auto', opt
         Minimum threshold used to identify significant signals in the PCA image
         obtained at each iteration, according to ``thr_mode``.
@@ -221,101 +397,6 @@ def ipca(*all_args: List, **all_kwargs: dict):
         Max radius in pixels where the STIM map will be considered. The max STIM
         value beyond r_out but within r_max will be used as minimum threshold.
         If r_max is set to None, the half-width of the frames will be used.
-    svd_mode : {'lapack', 'arpack', 'eigen', 'randsvd', 'cupy', 'eigencupy',
-        'randcupy', 'pytorch', 'eigenpytorch', 'randpytorch'}, str optional
-        Switch for the SVD method/library to be used.
-
-        ``lapack``: uses the LAPACK linear algebra library through Numpy
-        and it is the most conventional way of computing the SVD
-        (deterministic result computed on CPU).
-
-        ``arpack``: uses the ARPACK Fortran libraries accessible through
-        Scipy (computation on CPU).
-
-        ``eigen``: computes the singular vectors through the
-        eigendecomposition of the covariance M.M' (computation on CPU).
-
-        ``randsvd``: uses the randomized_svd algorithm implemented in
-        Sklearn (computation on CPU).
-
-        ``cupy``: uses the Cupy library for GPU computation of the SVD as in
-        the LAPACK version. `
-
-        `eigencupy``: offers the same method as with the ``eigen`` option
-        but on GPU (through Cupy).
-
-        ``randcupy``: is an adaptation of the randomized_svd algorithm,
-        where all the computations are done on a GPU (through Cupy). `
-
-        `pytorch``: uses the Pytorch library for GPU computation of the SVD.
-
-        ``eigenpytorch``: offers the same method as with the ``eigen``
-        option but on GPU (through Pytorch).
-
-        ``randpytorch``: is an adaptation of the randomized_svd algorithm,
-        where all the linear algebra computations are done on a GPU
-        (through Pytorch).
-
-    scaling : {None, "temp-mean", spat-mean", "temp-standard",
-        "spat-standard"}, None or str optional
-        Pixel-wise scaling mode using ``sklearn.preprocessing.scale``
-        function. If set to None, the input matrix is left untouched. Otherwise:
-
-        ``temp-mean``: temporal px-wise mean is subtracted.
-
-        ``spat-mean``: spatial mean is subtracted.
-
-        ``temp-standard``: temporal mean centering plus scaling pixel values
-        to unit variance. HIGHLY RECOMMENDED FOR ASDI AND RDI CASES!
-
-        ``spat-standard``: spatial mean centering plus scaling pixel values
-        to unit variance.
-
-    mask_center_px : None or int
-        If None, no masking is done. If an integer > 1 then this value is the
-        radius of the circular mask.
-    source_xy : tuple of int, optional
-        For ADI-PCA, this triggers a frame rejection in the PCA library, with
-        ``source_xy`` as the coordinates X,Y of the center of the annulus where
-        the PA criterion is estimated. When ``ncomp`` is a tuple, a PCA grid is
-        computed and the S/Ns (mean value in a 1xFWHM circular aperture) of the
-        given (X,Y) coordinates are computed.
-    delta_rot : int or float, optional
-        Factor for tunning the parallactic angle threshold, expressed in FWHM.
-        Default is 1 (excludes 1xFHWM on each side of the considered frame).
-    fwhm : float, optional
-        Known size of the FHWM in pixels to be used. Default value is 4.
-    imlib : str, optional
-        See the documentation of the ``vip_hci.preproc.frame_rotate`` function.
-    imlib2 : str, optional
-        See the documentation of the
-        ``vip_hci.preproc.cube_rescaling_wavelengths`` function.
-    interpolation : str, optional
-        See the documentation of the ``vip_hci.preproc.frame_rotate`` function.
-    collapse : {'median', 'mean', 'sum', 'trimmean'}, str optional
-        Sets the way of collapsing the frames for producing a final image.
-    check_memory : bool, optional
-        If True, it checks that the input cube is smaller than the available
-        system memory.
-    nproc : None or int, optional
-        Number of processes for parallel computing. If None the number of
-        processes will be set to (cpu_count()/2). Defaults to ``nproc=1``.
-    full_output: bool, optional
-        Whether to return the final median combined image only or with other
-        intermediate arrays.
-    verbose : bool, optional
-        If True prints intermediate info and timing.
-    weights: 1d numpy array or list, optional
-        Weights to be applied for a weighted mean. Need to be provided if
-        collapse mode is 'wmean'.
-    rtol: float, optional
-        Relative tolerance threshold element-wise in the significant signal
-        image compared to the same image obtained either 1 or 2 iterations
-        before, to consider convergence [more details in np.allclose].
-    atol: float, optional
-        Absolute tolerance threshold element-wise in the significant signal
-        image compared to the same image obtained either 1 or 2 iterations
-        before, to consider convergence [more details in np.allclose].
     smooth_ker: None or float or list/1darray of floats or 2darray, optional
         If a float: size in pixels of the Gaussian kernel to use on
         post-processed image obtained at each iteration to include the expected
@@ -325,6 +406,14 @@ def ipca(*all_args: List, **all_kwargs: dict):
         the number of iterations. Depending on your data, starting with a
         larger kernel (e.g. FWHM/2) and progressively decreasing it with
         iterations can provide better results in terms of signal recovery.
+    rtol: float, optional
+        Relative tolerance threshold element-wise in the significant signal
+        image compared to the same image obtained either 1 or 2 iterations
+        before, to consider convergence [more details in np.allclose].
+    atol: float, optional
+        Absolute tolerance threshold element-wise in the significant signal
+        image compared to the same image obtained either 1 or 2 iterations
+        before, to consider convergence [more details in np.allclose].
     continue_without_smooth_after_conv: bool, opt
         Whether to continue to iterate after convergence, but without applying
         the smoothing criterion. At this stage, with a good first guess of the
@@ -437,7 +526,7 @@ def ipca(*all_args: List, **all_kwargs: dict):
     if algo_params.mask_rdi is not None and algo_params.mode is not None:
         msg = "IPCA with first step initiated with data imputation is not "
         msg += "compatible with incremental mode. Set 'mode' to None."
-        raise TypeError("")
+        raise TypeError(msg)
 
     if algo_params.mode == "Juillard23":
         if no_greeds:

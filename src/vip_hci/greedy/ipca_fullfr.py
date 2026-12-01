@@ -99,17 +99,17 @@ def ipca(*all_args: List, **all_kwargs: dict):
 
     The algorithm finds significant disc or planet signal in the PCA image at
     each iteration, then subtracts it (after rotation) from the cube used to
-    build and project the principal components. This is repeated nit times,
+    build and project the principal components. This is repeated ``nit`` times,
     which progressively reduces geometric biases in the image
     (e.g. negative side lobes for ADI).
 
     The first reported usage of IPCA is in [PAI18], although the algorithm
     implementation here was presented in [PAI21] for ADI and [JUI24] for ARDI.
 
-    The same parameters as pca() can be provided, except 'batch'. There are two
-    additional parameters related to the iterative algorithm: the number of
-    iterations (nit) and the threshold (thr) used for the identification of
-    significant signals.
+    The same parameters as pca() can be provided, except 'batch'. There are
+    additional parameters related to the iterative algorithm, such as the
+    number of iterations (nit) and the threshold (thr) used for the
+    identification of significant signals.
 
     Note: IPCA can only be used in ADI, RDI, ARDI, R+ADI or R+ARDI modes.
 

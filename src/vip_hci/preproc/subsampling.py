@@ -118,12 +118,12 @@ def cube_collapse(cube, mode='median', n=50, w=None):
 
 def cube_subsample(array, n, mode="mean", w=None, parallactic=None,
                    verbose=True):
-    """Mean/Median combines frames in 3d or 4d cube with window ``n``.
+    """Mean/Median combines frames/slices in arrays with window ``n``.
 
     Parameters
     ----------
     array : numpy ndarray
-        Input 3d array, cube.
+        Input array, cube.
     n : int
         Window for mean/median.
     mode : {'mean','median', 'wmean'}, optional
@@ -138,8 +138,8 @@ def cube_subsample(array, n, mode="mean", w=None, parallactic=None,
         Resulting array.
     If ``parallactic`` is provided the the new cube and angles are returned.
     """
-    if array.ndim not in [3, 4]:
-        raise TypeError('The input array is not a cube or 3d or 4d array')
+    if array.ndim not in [1, 2, 3, 4]:
+        raise TypeError('The input array is not a 1d, 2d, 3d or 4d array')
 
     kwargs = {}
     if mode == 'median':
@@ -153,17 +153,24 @@ def cube_subsample(array, n, mode="mean", w=None, parallactic=None,
     else:
         raise ValueError('`Mode` should be either Mean or Median')
 
-    if array.ndim == 3:
+    if array.ndim <= 3:
         m = int(array.shape[0] / n)
         resid = array.shape[0] % n
-        y = array.shape[1]
-        x = array.shape[2]
-        arr = np.empty([m, y, x])
+        if array.ndim >= 1:
+            if array.ndim == 1:
+                arr = np.empty([m])
+        if array.ndim >= 2:
+            y = array.shape[1]
+            if array.ndim == 2:
+                arr = np.empty([m, y])
+        if array.ndim == 3:
+            x = array.shape[2]
+            arr = np.empty([m, y, x])
         if parallactic is not None:
             angles = np.zeros(m)
 
         for i in range(m):
-            arr[i, :, :] = func(array[n * i:n * i + n, :, :], axis=0, **kwargs)
+            arr[i] = func(array[n * i:n * i + n], axis=0, **kwargs)
             if parallactic is not None:
                 angles[i] = func(parallactic[n * i:n * i + n], **kwargs)
 

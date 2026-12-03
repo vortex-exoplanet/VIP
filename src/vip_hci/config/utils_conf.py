@@ -54,47 +54,156 @@ class SaveableEmpty(object):
 
 
 class Saveable(object):
+    """
+    Mixin providing ``save()`` and ``load()`` methods for VIP objects.
+
+    Objects are stored in a ``.npz`` file that contains only numeric, boolean
+    or fixed-width string arrays, so that it can be read back with
+    ``np.load(..., allow_pickle=False)``. Loading a file therefore never
+    unpickles (and never executes) data embedded in it.
+
+    Each attribute listed in ``_saved_attributes`` is stored as follows:
+
+    - ``None`` is stored as an ``_none_<attr>`` flag (no data entry);
+    - python/numpy scalars (int, float, bool, complex, str) are stored as 0-d
+      typed arrays, flagged with ``_item_<attr>``;
+    - lists/tuples are stored as typed arrays, flagged with ``_seq_<attr>``
+      (whose value records the original container type);
+    - numpy arrays are stored as they are (object arrays are refused).
+    """
+
+    # version of the on-disk format written by ``save()``. Files written by
+    # VIP <= 2.1.2 do not contain the ``_vip_format`` entry (format 1).
+    _vip_file_format = 2
+
+    @staticmethod
+    def _to_safe_array(name, value):
+        """Convert ``value`` to a numpy array that does not require pickle."""
+        arr = np.asarray(value)
+        if arr.dtype.hasobject or arr.dtype.kind not in "biufcUSM?m":
+            raise TypeError(
+                "Attribute '{}' of type {} cannot be saved without pickle. "
+                "Only None, scalars, strings, numeric/string sequences and "
+                "non-object numpy arrays are supported.".format(
+                    name, type(value).__name__
+                )
+            )
+        return arr
+
     def save(self, filename):
         """
         Save a VIP object to a npz file.
 
-
+        Parameters
+        ----------
+        filename : str or pathlib.Path
+            Output file name. numpy appends the ``.npz`` extension if it is
+            missing.
         """
         vip_object = self.__class__.__name__
 
-        if hasattr(self, "_saved_attributes"):
-            data = {}
-
-            for a in self._saved_attributes:
-                if hasattr(self, a):
-                    data[a] = getattr(self, a)
-
-                    # set marker to re-build the original datatype
-                    # (for non-np types like float, string, ...)
-                    if not isinstance(getattr(self, a), np.ndarray):
-                        data["_item_{}".format(a)] = True
-
-                np.savez_compressed(
-                    filename, _vip_version=version('vip_hci'), _vip_object=vip_object, **data
-                )
-
-        else:
+        if not hasattr(self, "_saved_attributes"):
             raise RuntimeError(
                 "_saved_attributes not found for class {}" "".format(vip_object)
             )
 
+        data = {}
+        for a in self._saved_attributes:
+            if not hasattr(self, a):
+                continue
+            value = getattr(self, a)
+
+            if value is None:
+                data["_none_{}".format(a)] = np.array(True)
+            elif isinstance(value, np.ndarray):
+                data[a] = self._to_safe_array(a, value)
+            elif isinstance(value, (list, tuple)):
+                if isinstance(value, tuple):
+                    seq = "tuple"
+                elif len(value) > 0 and all(
+                    isinstance(v, tuple) for v in value
+                ):
+                    seq = "list_of_tuples"
+                else:
+                    seq = "list"
+                data[a] = self._to_safe_array(a, value)
+                data["_seq_{}".format(a)] = np.array(seq)
+            else:
+                # scalar: stored as a 0-d typed array, unpacked on load
+                arr = self._to_safe_array(a, value)
+                if arr.ndim != 0:
+                    raise TypeError(
+                        "Attribute '{}' of type {} cannot be saved."
+                        "".format(a, type(value).__name__)
+                    )
+                data[a] = arr
+                data["_item_{}".format(a)] = np.array(True)
+
+        np.savez_compressed(
+            filename,
+            _vip_version=np.array(str(version("vip_hci"))),
+            _vip_object=np.array(str(vip_object)),
+            _vip_format=np.array(self._vip_file_format),
+            **data,
+        )
+
     @classmethod
-    def load(cls, filename):
+    def load(cls, filename, allow_pickle=False):
+        """
+        Load a VIP object from a npz file written by ``save()``.
+
+        Parameters
+        ----------
+        filename : str or pathlib.Path
+            Path to the file. The ``.npz`` extension may be omitted.
+        allow_pickle : bool, optional
+            [Default: False] Whether to allow loading pickled object arrays.
+            This is only needed for some files written with VIP <= 2.1.2 (e.g.
+            those containing ``None`` attributes). WARNING: unpickling can
+            execute arbitrary code; only set to True for files from a trusted
+            source. Files written with the current version never need it.
+
+        Returns
+        -------
+        obj : instance of the calling class
+            The restored object.
+        """
         filename = Path(filename).resolve()
+        if not filename.exists() and filename.with_suffix(".npz").exists():
+            filename = filename.with_suffix(".npz")
+
         try:
-            data = np.load(filename, allow_pickle=True)
-        except FileNotFoundError:
-            data = np.load(filename.with_suffix(".npz"), allow_pickle=True)
+            npz = np.load(filename, allow_pickle=allow_pickle)
+            if not isinstance(npz, np.lib.npyio.NpzFile):
+                raise RuntimeError(
+                    "The file you specified is not a VIP object.")
+            with npz:
+                if "_vip_object" not in npz.files:
+                    raise RuntimeError(
+                        "The file you specified is not a VIP object.")
+                data = {k: npz[k] for k in npz.files}
+        except ValueError as e:
+            if not allow_pickle and "allow_pickle" in str(e):
+                raise ValueError(
+                    "The file {} contains pickled object arrays, which are not"
+                    " loaded by default because unpickling can execute "
+                    "arbitrary code. If the file was written with VIP <= "
+                    "2.1.2 and comes from a trusted source, use "
+                    "`{}.load(filename, allow_pickle=True)`, then re-save it "
+                    "with `save()` to convert it to the safe format."
+                    "".format(filename, cls.__name__)
+                ) from e
+            raise
 
-        if "_vip_object" not in data:
-            raise RuntimeError("The file you specified is not a VIP object.")
+        def _read_str(key):
+            arr = data[key]
+            if arr.ndim != 0 or arr.dtype.kind not in "US":
+                raise RuntimeError(
+                    "Invalid '{}' entry in the file.".format(key))
+            val = arr.item()
+            return val.decode() if isinstance(val, bytes) else val
 
-        file_vip_object = data["_vip_object"].item()
+        file_vip_object = _read_str("_vip_object")
         if file_vip_object != cls.__name__:
             raise RuntimeError(
                 "The object in the file is of type '{}', please "
@@ -102,28 +211,46 @@ class Saveable(object):
                 "".format(file_vip_object)
             )
 
-        file_vip_version = data["_vip_version"].item()
-        if file_vip_version != version('vip_hci'):
-            print(
-                "The file was saved with VIP {}. There may be some"
-                "compatibility issues. Use with care."
-                "".format(file_vip_version)
-            )
+        if "_vip_version" in data:
+            file_vip_version = _read_str("_vip_version")
+            if file_vip_version != version("vip_hci"):
+                print(
+                    "The file was saved with VIP {}. There may be some "
+                    "compatibility issues. Use with care."
+                    "".format(file_vip_version)
+                )
 
         self = SaveableEmpty()
         self.__class__ = cls
 
-        for k in data:
+        saved = getattr(cls, "_saved_attributes", None)
+        for k, arr in data.items():
             if k.startswith("_"):
                 continue
+            # only restore declared attributes (when the class declares them)
+            if saved is not None and k not in saved:
+                continue
 
-            if "_item_{}".format(k) in data:
-                setattr(self, k, data[k].item())  # un-pack np array
+            if "_seq_{}".format(k) in data:
+                seq = data["_seq_{}".format(k)].item()
+                value = arr.tolist()
+                if seq == "tuple":
+                    value = tuple(value)
+                elif seq == "list_of_tuples":
+                    value = [tuple(v) if isinstance(v, list) else v
+                             for v in value]
+            elif "_item_{}".format(k) in data:
+                # un-pack 0-d array to python scalar. Non 0-d arrays flagged
+                # as items only exist in files written with VIP <= 2.1.2 (e.g.
+                # lists), they are restored as python lists.
+                value = arr.item() if arr.ndim == 0 else arr.tolist()
             else:
-                setattr(self, k, data[k])
+                value = arr
+            setattr(self, k, value)
 
-        # add non-saved, but expected attributes (backwards compatibility)
-        for exp_k in self._saved_attributes:
+        # attributes saved as None, and expected attributes missing from the
+        # file (backwards compatibility)
+        for exp_k in saved or []:
             if exp_k not in data:
                 setattr(self, exp_k, None)
 

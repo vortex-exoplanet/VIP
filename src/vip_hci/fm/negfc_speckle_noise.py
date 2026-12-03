@@ -24,7 +24,7 @@ def speckle_noise_uncertainty(cube, p_true, angle_range, derot_angles, algo,
                               algo_options={}, transmission=None,
                               radial_gradient=False, mu_sigma=None, wedge=None,
                               weights=None, force_rPA=False, ndet=None,
-                              nproc=None, simplex_options=None, bins=None,
+                              nproc=1, simplex_options=None, bins=None,
                               save=False, output=None, verbose=True,
                               full_output=True, plot=False, sigma_trim=None):
     """

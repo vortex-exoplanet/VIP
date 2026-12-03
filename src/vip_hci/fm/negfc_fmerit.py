@@ -796,11 +796,12 @@ def get_mu_and_sigma(cube, angs, ncomp, annulus_width, aperture_radius, fwhm,
                                          kernel_size=hp_kernel)
 
     if algo == pca_annulus:
+        awidth = algo_opt_copy.pop("annulus_width", annulus_width)
         pca_res = pca_annulus(
             array,
             angs,
             ncomp,
-            annulus_width,
+            awidth,
             r_guess,
             cube_ref,
             svd_mode,
@@ -816,7 +817,7 @@ def get_mu_and_sigma(cube, angs, ncomp, annulus_width, aperture_radius, fwhm,
                 array,
                 -angs,
                 ncomp,
-                annulus_width,
+                awidth,
                 r_guess,
                 cube_ref,
                 svd_mode,

@@ -603,7 +603,7 @@ def throughput(
     ADI+mSDI).
 
     The final throughput is the average of the same procedure measured in
-    ``nbranch`` azimutally equidistant branches.
+    ``nbranch`` azimuthally equidistant branches.
 
     Parameters
     ----------
@@ -616,14 +616,14 @@ def throughput(
         Frame with the psf template for the fake companion(s).
         PSF must be centered in array. Normalization is done internally.
     fwhm: int or float or 1d array, optional
-        The the Full Width Half Maximum in pixels. It can handle a different
+        The Full Width Half Maximum in pixels. It can handle a different
         FWHM value for different wavelengths (IFS data).
     algo : callable or function
-        The post-processing algorithm, e.g. vip_hci.pca.pca. Third party Python
+        The post-processing algorithm, e.g. vip_hci.psfsub.pca. Third party Python
         algorithms can be plugged here. They must have the parameters: 'cube',
         'angle_list' and 'verbose'. Optionally a wrapper function can be used.
     nbranch : int optional
-        Number of branches on which to inject fakes companions. Each branch
+        Number of branches on which to inject fake companions. Each branch
         is tested individually.
     theta : float, optional
         Angle in degrees for rotating the position of the first branch that by
@@ -850,8 +850,8 @@ def throughput(
             for irad in range(fc_rad_sep):
                 radvec = vector_radd[irad::fc_rad_sep]
                 cube_fc = array.copy()
-                # filling map with small numbers
-                fc_map = np.ones_like(array[0]) * 1e-6
+                # filling map with zeros
+                fc_map = np.zeros_like(array[0])
                 fcy = []
                 fcx = []
                 for i in range(radvec.shape[0]):
@@ -975,8 +975,8 @@ def throughput(
                 thetavec = range(int(theta), int(theta) +
                                  360, 360 // len(radvec))
                 cube_fc = array.copy()
-                # filling map with small numbers
-                fc_map = np.ones_like(array[:, 0]) * 1e-6
+                # filling map with zeros
+                fc_map = np.zeros_like(array[:, 0])
                 fcy = []
                 fcx = []
                 for i in range(radvec.shape[0]):

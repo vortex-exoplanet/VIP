@@ -57,7 +57,7 @@ def algo_fast_paco(ds):
         fwhm=ds.fwhm * ds.px_scale,
         verbose=True,
     )
-    snr, flux = fp.run(cpu=cpu_count() // 2)
+    snr, flux = fp.run(nproc=1)
     return snr
 
 
@@ -70,7 +70,7 @@ def algo_fast_paco_parallel(ds):
         fwhm=ds.fwhm * ds.px_scale,
         verbose=True,
     )
-    snr, flux = fp.run(cpu=cpu_count() // 2)
+    snr, flux = fp.run(nproc=max(2, cpu_count() // 2))
     return snr
 
 
@@ -83,7 +83,7 @@ def algo_full_paco(ds):
         fwhm=ds.fwhm * ds.px_scale,
         verbose=True,
     )
-    snr, flux = fp.run(cpu=cpu_count() // 2)
+    snr, flux = fp.run(nproc=max(2, cpu_count() // 2))
     return snr
 
 
@@ -156,4 +156,4 @@ def test_algos(injected_cube_position, algo, make_detmap):
     else:
         detmap = frame
 
-    check_detection(detmap, position, ds.fwhm, snr_thresh=2)
+    check_detection(detmap, position, ds.fwhm, snr_thresh=5)

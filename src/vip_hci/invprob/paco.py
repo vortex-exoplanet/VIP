@@ -1,10 +1,24 @@
 """
 Implementation of the PACO algorithm for VIP, based on [FLA18]_.
 
-Variable naming is based on the notation of [FLA18]_, see table 1 in the paper
-for a description.
+PACO models the background (speckles and noise) locally, with the mean and
+the shrunk covariance of the patches observed at each pixel throughout the
+ADI sequence, and detects point sources with a generalized likelihood ratio
+test along their trajectories. Two variants are provided:
 
-Last updated 2022-05-09 by Evert Nasedkin (nasedkinevert@gmail.com).
+- ``FastPACO`` (Alg. 2 of [FLA18]_): the statistics are learned once per
+  pixel, and the detection terms interpolated along the trajectories.
+- ``FullPACO`` (Alg. 1 of [FLA18]_): the statistics are learned at the
+  nearest pixel of each frame position, with a sub-pixel PSF model.
+
+Both are thin layers over ``vip_hci.invprob.paco_asdi.PACOASDI``, which
+handles ADI data as a single spectral channel. ``flux_estimate`` implements
+the unbiased flux estimation of Alg. 3 of [FLA18]_, with sub-pixel
+astrometry.
+
+Variable naming is based on the notation of [FLA18]_, see table 1 in the
+paper for a description. Positions are (y, x) unless stated otherwise: the
+legacy methods taking or returning (x, y) say so.
 
 .. [FLA18]
    | Flasseur et al. 2018
@@ -15,87 +29,82 @@ Last updated 2022-05-09 by Evert Nasedkin (nasedkinevert@gmail.com).
      <https://ui.adsabs.harvard.edu/abs/2018A%26A...618A.138F/abstract>`_
 
 """
-import sys
+__author__ = "Evert Nasedkin"
+__all__ = ['FastPACO',
+           'FullPACO']
+
+import warnings
+from abc import ABC
 from abc import abstractmethod
-from typing import Callable
 from typing import Optional
 from typing import Tuple
 from typing import Union
 
 import numpy as np
-from scipy import ndimage
-from scipy.ndimage import filters
 
-from ..config.utils_conf import iterable
-from ..config.utils_conf import pool_map
-from ..fm import normalize_psf
 from ..metrics.detection import detection
 from ..preproc.rescaling import cube_px_resampling
 from ..preproc.rescaling import frame_px_resampling
-from ..preproc.rescaling import frame_shift
-from ..var.coords import cart_to_pol
-from ..var.coords import pol_to_cart
-#import os
-# Required so numpy parallelization doesn't conflict with multiprocessing
-# os.environ["MKL_NUM_THREADS"] = "1"
-# os.environ["NUMEXPR_NUM_THREADS"] = "1"
-# os.environ["OMP_NUM_THREADS"] = "1"
-#from multiprocessing import Pool
-__author__ = "Evert Nasedkin"
-__all__ = ['FastPACO',
-           'FullPACO']
+from ..var.coords import frame_center
+from .paco_asdi import PACOASDI
+from .paco_asdi import _nproc as _nproc_default
+from .utils_paco import disk_offsets
+from .utils_paco import find_local_maxima
+from .utils_paco import frame_positions
+from .utils_paco import learn_background
+from .utils_paco import sample_map
+from .utils_paco import shrinkage_factor as _shrinkage_factor
 
 
-class PACO:
+class PACO(ABC):
     """
-    This class implements the bulk of the PACO algorithm as described in
-    [FLA18]_. In general, the idea is to take in an ADI stack of images and
-    statistically determine if there is a signal above the background in each
-    'patch' of the image. This is done by tracing the ark of the hypothesized
-    planet through the stack, and comparing this set of patches to a set
-    consisting of background only. This is done for each pixel (or sub-pixel)
-    location in the image. The output is a signal-to-noise and/or a flux map
-    over the field of view. The user can choose to use FullPACO or FastPACO,
-    which are described by algorithms 1 and 2 of [FLA18]_. FastPACO has been
-    parallelized, and is the recommended usage.
+    Base class of the PACO algorithm [FLA18]_. The idea is to take in an ADI
+    stack of images and statistically determine if there is a signal above
+    the background in each 'patch' of the image, by following the arc of the
+    hypothesized planet through the stack and comparing it with a local
+    statistical model of the background. The output is a signal-to-noise
+    and a flux map over the field of view; the flux of detected sources can
+    then be estimated without bias with ``flux_estimate``.
 
-    This output can then be used to compute an unbiased estimate of the flux
-    of point sources detected in the image above some user-supplied detection
-    threshold.
+    Use ``FastPACO`` (recommended) or ``FullPACO``, which implement Alg. 2
+    and 1 of [FLA18]_.
 
     Parameters
     ----------
     cube : numpy.ndarray
-        3D science frames taken in pupil tracking/ADI mode.
-        Dimensions should be (time, x, y), and units should be detector units
-        (ie output of SPHERE or GPI reduction pipelines). The data should be
-        centered, and have pre-processing already applied (e.g. bad pixel
-        correction).
+        3D science frames taken in pupil tracking/ADI mode, (time, y, x), in
+        detector units. The data should be centered (star on
+        ``vip_hci.var.frame_center``), with pre-processing already applied
+        (e.g. bad pixel correction). NaNs mark missing data.
     angles : numpy.ndarray
-        List of derotation angles for each frame in degrees. Length of this
-        array should be the same as the time axis of the science cube.
+        Derotation angles of the frames in degrees (VIP convention).
     psf : numpy.ndarray
-        Unsaturated PSF image. If a cube is provided, the median of the cube
-        will be used.
+        Unsaturated, centered PSF image. If a cube is provided, its median is
+        used. Fluxes are returned in units of this PSF (scaled by
+        dit_science/dit_psf/nd_transmission), i.e. as contrasts if it is the
+        unsaturated star.
     dit_psf : float, optional
-        Integration time of the unsaturated PSF in seconds. The PSF is
-        normalised to dit_science/dit_psf/nd_transmission.
+        Integration time of the unsaturated PSF in seconds.
     dit_science : float, optional
-        Integration time of the science frames in seconds. The PSF is normalised
-        to dit_science/dit_psf/nd_transmission.
+        Integration time of the science frames in seconds.
     nd_transmission : float, optional
-        Transmission of an ND filter used to aquire the unsaturated PSF. The PSF
-        is normalised to dit_science/dit_psf/nd_transmission.
+        Transmission of an ND filter used to acquire the unsaturated PSF.
     fwhm : float, optional
-        FWHM of PSF in arcseconds. Default values give 4px radius.
+        FWHM of the PSF in arcseconds.
     pixscale : float, optional
-        Detector pixel scale in arcseconds per pixel.  Default values give 4px
-        radius.
+        Detector pixel scale in arcseconds per pixel. The patch radius is
+        floor(fwhm / pixscale) pixels (4 px with the default values).
     rescaling_factor : float, optional
         Scaling for sub/super pixel resolution for PACO. Will rescale both the
         science cube and the PSF.
     verbose : bool, optional
         Sets level of printed outputs.
+    robust : bool, optional
+        If True, also estimate patch-specific scaling factors of the
+        covariances (Alg. 1 of [FLA20]_), which makes the detection robust to
+        frames of variable quality. False (default) gives the original PACO.
+    patch_radius : float, optional
+        Patch radius in pixels, overriding floor(fwhm / pixscale).
     """
 
     def __init__(self,
@@ -108,103 +117,143 @@ class PACO:
                  fwhm: Optional[float] = 4.0,
                  pixscale: Optional[float] = 1.0,
                  rescaling_factor: Optional[float] = 1.0,
-                 verbose: Optional[bool] = False) -> None:
+                 verbose: Optional[bool] = False,
+                 robust: bool = False,
+                 patch_radius: Optional[float] = None) -> None:
 
-        # Science image setup
-        try:
-            self.cube = cube
-        except BaseException:
+        cube = np.asarray(cube)
+        if cube.ndim != 3:
             raise ValueError("You must provide a 3D cube of science data!")
+        self.set_cube(cube)
+        self.set_angles(angles)
+        if len(self.angles) != self.num_frames:
+            raise ValueError("`angles` must have one entry per frame.")
 
-        self.num_frames = self.cube.shape[0]
-        self.width = self.cube.shape[2]
-        self.height = self.cube.shape[1]
+        psf = np.asarray(psf, dtype=float)
+        if psf.ndim > 2:
+            psf = np.nanmedian(psf, axis=0)
+        if psf.ndim != 2:
+            raise ValueError("You must provide an unsaturated PSF image!")
+        self.dit_science = dit_science
+        self.dit_psf = dit_psf
+        self.nd_transmission = nd_transmission
+        self.psf = psf * dit_science / dit_psf / nd_transmission
 
-        # Parallactic angles
-        try:
-            self.angles = angles
-        except BaseException:
-            raise ValueError("You must provide an array of parallactic angles!")
-
-        # Pixel scaling
         self.pixscale = pixscale
         self.rescaling_factor = rescaling_factor
-
-        # PSF setup
-        self.fwhm = int(fwhm/pixscale)
-        try:
-            # How do we want to deal with stacks of psfs? Median? Just take the first one?
-            # Ideally if nPSFs = nImages, use each for each. Need to update!
-            if len(psf.shape) > 2:
-                psf = np.nanmedian(psf, axis=0)
-            self.psf = psf * dit_science/dit_psf/nd_transmission
-            self.dit_science = dit_science
-            self.dit_psf = dit_psf
-
-            mask = create_boolean_circular_mask(self.cube[0].shape,
-                                                radius=self.fwhm)
-            self.patch_area_pixels = self.cube[0][mask].ravel().shape[0]
-        except BaseException:
-            raise ValueError("You must provide an unsaturated PSF image!")
-
-        self.patch_width = 2*int(self.fwhm) + 3
+        self.fwhm = fwhm / pixscale  # pixels
+        self._patch_radius = patch_radius
+        self.robust = robust
         self.verbose = verbose
 
         # These are what we're calculating
         self.snr = None
         self.flux = None
         self.std = None
+        self._engine = None
 
-        # Diagnostics
         if self.verbose:
-            print("---------------------- ")
-            print("Summary of PACO setup: \n")
-            print(f"Image Cube shape = {self.cube.shape}")
-            print(f"PIXSCALE = {self.pixscale:06}")
-            print("PSF |  Area  |  Rad   |  Width | ")
-            print(f"    |   {self.patch_area_pixels:01}   |"
-                  + f"  {self.fwhm:02}    |  {self.psf.shape[0]:03}   | ")
-            print(f"Patch width: {self.patch_width}")
-            print("---------------------- \n")
-            sys.stdout.flush()
+            self._print_setup("Summary of PACO setup:")
+
+    def _print_setup(self, title: str) -> None:
+        print("---------------------- ")
+        print(title)
+        print(f"Image Cube shape = {self.cube.shape}")
+        print(f"PIXSCALE = {self.pixscale:06}")
+        print(f"FWHM = {self.fwhm:.2f} px, patch radius = "
+              f"{self.patch_radius} px, K = {self.patch_area_pixels} pixels")
+        print("---------------------- ")
+
+    # ---------------------------------------------------------- geometry ---
+    @property
+    def num_frames(self) -> int:
+        return self.cube.shape[0]
+
+    @property
+    def height(self) -> int:
+        return self.cube.shape[1]
+
+    @property
+    def width(self) -> int:
+        return self.cube.shape[2]
+
+    @property
+    def patch_radius(self) -> float:
+        if self._patch_radius is not None:
+            return self._patch_radius
+        return float(max(1, np.floor(self.fwhm)))
+
+    @property
+    def patch_area_pixels(self) -> int:
+        return len(disk_offsets(self.patch_radius))
+
+    @property
+    def patch_width(self) -> int:
+        return 2 * int(self.patch_radius) + 3
+
+    # ------------------------------------------------------- computation ---
+    def _get_engine(self,
+                    use_subpixel_psf_astrometry: bool = True) -> PACOASDI:
+        """The PACO ASDI engine, with ADI data as a single channel."""
+        if (self._engine is None or
+                self._engine.subpixel_psf != use_subpixel_psf_astrometry):
+            self._engine = PACOASDI(self.cube, self.angles, self.psf,
+                                    fwhm=self.fwhm,
+                                    patch_radius=self.patch_radius,
+                                    robust=self.robust, aligned=True,
+                                    subpixel_psf=use_subpixel_psf_astrometry)
+        return self._engine
 
     @abstractmethod
+    def _detection_maps(self, engine: PACOASDI, nproc: int) -> None:
+        """Compute the single-channel maps of ``engine``."""
+
     def PACOCalc(self,
                  phi0s: np.ndarray,
                  use_subpixel_psf_astrometry: Optional[bool] = True,
-                 cpu: Optional[int] = 1) -> None:
+                 nproc: Optional[int] = 1,
+                 cpu: Optional[int] = None) -> Tuple[np.ndarray, np.ndarray]:
         """
-        This function is algorithm dependant, and sets up the actual
-        calculation process.
+        Detection terms at a list of test positions.
 
         Parameters
         ----------
         phi0s : numpy.ndarray
-            Array of pixel coordinates to try to search for the planet signal.
-            Typically a grid created using numpy.meshgrid.
+            (n, 2) array of (x, y) pixel coordinates.
         use_subpixel_psf_astrometry : bool
-            If true, the PSF model for each patch is shifted to the correct
-            location as predicted by the starting location and the parallactic
-            angles, before being resampled for the patch. If false, the PSF
-            model is simply located at the center of each patch. Significantly
-            improves performance if set to False, but the SNR is reduced.
+            If True, the PSF model for each patch is shifted to the sub-pixel
+            position predicted by the starting location and the parallactic
+            angles (``FullPACO`` only; ``FastPACO`` always centers it).
+        nproc : int or None, optional
+            Number of processes. If None, half of the available CPUs.
         cpu : int, optional
-            Number of cpus to use for parallelization.
+            Deprecated alias of ``nproc``.
 
         Returns
         -------
         a : numpy.ndarray
-            a_l from Equation 15 of [FLA18]_
+            Sum over frames of a_l, Eq. 15 of [FLA18]_ (inverse variance of
+            the flux estimate).
         b : numpy.ndarray
-            b_l from Equation 16 of [FLA18]_
+            Sum over frames of b_l, Eq. 16 of [FLA18]_.
         """
+        nproc = _nproc(nproc, cpu)
+        engine = self._get_engine(use_subpixel_psf_astrometry)
+        if engine.snr_spectral is None:
+            self._detection_maps(engine, nproc)
+        xy = np.asarray(phi0s, dtype=float).reshape(-1, 2)
+        coords = xy[:, ::-1].T
+        var = sample_map(engine.var_spectral[0], coords)
+        flux = sample_map(engine.flux_spectral[0], coords)
+        return 1 / var, flux / var
 
     def run(self,
-            cpu: Optional[int] = 1,
+            nproc: Optional[int] = 1,
             imlib: Optional[str] = 'vip-fft',
             interpolation: Optional[str] = 'lanczos4',
             keep_center: Optional[bool] = True,
-            use_subpixel_psf_astrometry: Optional[bool] = True) -> Tuple[np.ndarray, np.ndarray]:
+            use_subpixel_psf_astrometry: Optional[bool] = True,
+            cpu: Optional[int] = None) -> Tuple[np.ndarray, np.ndarray]:
         """
         Run method of the PACO class. This function wraps up the PACO
         calculation steps, and returns the snr and flux estimates as
@@ -214,8 +263,8 @@ class PACO:
 
         Parameters
         ----------
-        cpu : int, optional
-            Number of processers to use
+        nproc : int or None, optional
+            Number of processes. If None, half of the available CPUs.
         imlib : str, optional
             See the documentation of the ``vip_hci.preproc.frame_px_resampling``
             function.
@@ -224,15 +273,16 @@ class PACO:
             function.
         keep_center: bool, opt
             If input dimensions are even and the star centered (i.e. on
-            dim//2, dim//2), whether to keep the star centered after scaling, i.e.
-            on (new_dim//2, new_dim//2). For a non-centered input cube, better to
-            leave it to False.
+            dim//2, dim//2), whether to keep the star centered after scaling,
+            i.e. on (new_dim//2, new_dim//2). For a non-centered input cube,
+            better to leave it to False.
         use_subpixel_psf_astrometry : bool
-            If true, the PSF model for each patch is shifted to the correct
-            location as predicted by the starting location and the parallactic
-            angles, before being resampled for the patch. If false, the PSF
-            model is simply located at the center of each patch. Significantly
-            improves performance if set to False, but the SNR is reduced.
+            If True, the PSF model for each patch is shifted to the sub-pixel
+            position predicted by the starting location and the parallactic
+            angles. If False, it is centered on the patch. Only used by
+            ``FullPACO`` and ``flux_estimate``.
+        cpu : int, optional
+            Deprecated alias of ``nproc``.
 
         Returns
         -------
@@ -243,268 +293,139 @@ class PACO:
             2D map of the flux estimate as computed by PACO
             This is b/a, as in eqn 21 of [FLA18]_.
         """
-
-        if self.rescaling_factor != 1:
+        nproc = _nproc(nproc, cpu)
+        if self.rescaling_factor != 1 and not self._rescaled:
             self.rescale_cube_and_psf(imlib=imlib,
                                       interpolation=interpolation,
-                                      keep_center=keep_center,
-                                      verbose=self.verbose)
+                                      keep_center=keep_center)
             if self.verbose:
-                print("---------------------- ")
-                print(f"Using {cpu} processor(s).")
-                print(f"Rescaled Image Cube shape: {self.cube.shape}")
-                print("Rescaled PSF:")
-                print("PSF |  Area  |  Rad   |  Width | ")
-                print(f"    |   {self.patch_area_pixels:01}   |"
-                      + f"  {self.fwhm:02}    |  {self.psf.shape[0]:03}   | ")
-                print("---------------------- \n")
+                self._print_setup("Rescaled PACO setup:")
 
-        # Setup pixel coordinates
-        x, y = np.meshgrid(np.arange(0, self.height),
-                           np.arange(0, self.width))
-        phi0s = np.column_stack((x.flatten(), y.flatten()))
-        # Compute a,b
-        a, b = self.PACOCalc(np.array(phi0s), cpu=cpu)
+        engine = self._get_engine(use_subpixel_psf_astrometry)
+        if self.verbose:
+            print(f"Computing the detection maps with {nproc} process(es)...")
+        self._detection_maps(engine, nproc)
+        self.snr = engine.snr_spectral[0]
+        self.flux = engine.flux_spectral[0]
+        self.std = np.sqrt(engine.var_spectral[0])
+        return self.snr, self.flux
 
-        # Reshape into a 2D image, with the same dimensions as the input images
-        a = np.reshape(a, (self.height, self.width))
-        b = np.reshape(b, (self.height, self.width))
-        # Output arrays
-        snr = b/np.sqrt(a)
-        flux = b/a
-        self.snr = snr
-        self.flux = flux
-        self.std = 1/np.sqrt(a)
-        return snr, flux
-
-    """
-    Utility Functions
-    """
-    # Set the image stack to be processed
-
+    # ---------------------------------------------------------- setters ---
     def set_cube(self, cube: np.ndarray) -> None:
         """
-        Provide a 3D image array to process. This updates
-        the science cube, and the associated dimensions.
-
-        Parameters
-        ----------
-        cube : numpy.ndarray
-            3D science frames taken in pupil tracking/ADI mode.
-            Dimensions should be (time, x, y), and units should be detector
-            units (ie output of SPHERE or GPI reduction pipelines). The data
-            should be centered, and have pre-processing already applied (e.g.
-            bad pixel correction).
+        Provide a 3D image array to process (time, y, x). Float32 cubes are
+        processed in float32.
         """
-        self.cube = np.array(cube)
-        self.num_frames = self.cube.shape[0]
-        self.width = self.cube.shape[2]
-        self.height = self.cube.shape[1]
+        cube = np.asarray(cube)
+        if not np.issubdtype(cube.dtype, np.floating):
+            cube = cube.astype(float)
+        self.cube = cube
+        self._rescaled = False
+        self._engine = None
 
-    # Set the template PSF
     def set_psf(self, psf: np.ndarray) -> None:
         """
-        Read in the PSF template
-
-        Parameters
-        ----------
-        psf: numpy.ndarray
-            An unsaturated psf to use as the template.
+        Set the PSF template, already scaled to the science frames.
         """
-        self.psf = psf
+        self.psf = np.asarray(psf, dtype=float)
+        self._engine = None
 
-    # Set parallactic angles
     def set_angles(self, angles: np.ndarray) -> None:
         """
-        Set the rotation angle for each frame
-
-        Parameters
-        ----------
-        angles: numpy.ndarray
-            A list of the parallactic angles for each frame of the science data.
+        Set the derotation angle of each frame, in degrees.
         """
+        self.angles = np.asarray(angles, dtype=float).ravel()
+        self._engine = None
 
-        self.angles = angles
+    def set_scale(self, scale: float) -> None:
+        """
+        Set subpixel scaling factor. Greater than one will result in an
+        upsampled image, less than one will result in a downsampled image.
+        Applied by the next ``run`` (or ``rescale_cube_and_psf``).
+        """
+        self.rescaling_factor = scale
+        self._rescaled = False
 
+    def rescale_cube_and_psf(self,
+                             imlib: Optional[str] = 'vip-fft',
+                             interpolation: Optional[str] = 'lanczos4',
+                             keep_center: Optional[bool] = True,
+                             verbose: Optional[bool] = False) -> None:
+        """
+        Rescale each image in the stack and the PSF by ``rescaling_factor``,
+        and update the pixel scale and FWHM accordingly. Wraps
+        ``vip_hci.preproc.cube_px_resampling``, see its documentation for the
+        arguments.
+        """
+        if self.rescaling_factor == 1:
+            if verbose or self.verbose:
+                print("Scale is 1, no scaling applied.")
+            return
+        f = self.rescaling_factor
+        cube = cube_px_resampling(self.cube, f, imlib=imlib,
+                                  interpolation=interpolation,
+                                  keep_center=keep_center, verbose=False)
+        self.psf = frame_px_resampling(self.psf, f, imlib=imlib,
+                                       interpolation=interpolation,
+                                       keep_center=keep_center,
+                                       verbose=False)
+        self.set_cube(cube)
+        self._rescaled = True
+        self.pixscale = self.pixscale / f
+        self.fwhm = self.fwhm * f
+        if self._patch_radius is not None:
+            self._patch_radius = self._patch_radius * f
+
+    # ------------------------------------------------------ math helpers ---
     def get_patch(self,
                   px: Tuple[int, int],
                   width: Optional[int] = None,
                   mask: Optional[np.ndarray] = None) -> np.ndarray:
         """
-        Gets patch at given pixel px with size k for the current img sequenc
+        Column of patches centered on pixel ``px`` = (y, x) through the
+        (unrotated) stack, used to learn the background statistics.
 
         Parameters
         ----------
         px : Tuple[int, int]
-            Pixel coordinates for center of patch
-        width : int
-            width of a square patch to be masked
+            (y, x) pixel coordinates of the center of the patch.
+        width : int, optional
+            Unused, kept for backward compatibility.
+        mask : numpy.ndarray, optional
+            2D boolean mask selecting the patch pixels, instead of the disc
+            of radius ``patch_radius`` centered on ``px``.
 
         Returns
         -------
         patch : numpy.ndarray
-            A PACO "patch". This is a column through the time dimension of the
-            unrotated frames, used to build the background statistics at the
-            location of a given pixel.
+            (time, K) patches; all NaN if the patch crosses the frame edge.
         """
-        if width is None:
-            width = self.patch_width
-        if mask is None:
-            mask = create_boolean_circular_mask(self.cube[0].shape,
-                                                radius=self.fwhm,
-                                                center=px)
-        k = int(width/2)
-        if width % 2 != 0:
-            k2 = k+1
-        else:
-            k2 = k
-        nx, ny = np.shape(self.cube[0])[:2]
-        if px[0]+k2 > nx or px[0]-k < 0 or px[1]+k2 > ny or px[1]-k < 0:
-            return np.ones((self.num_frames, self.patch_area_pixels))*np.nan
-        patch = self.cube[np.broadcast_to(mask, self.cube.shape)]\
-            .reshape(self.num_frames, self.patch_area_pixels)
-        return patch
-
-    def set_scale(self, scale: float) -> None:
-        """
-        Set subpixel scaling factor
-
-        Parameters
-        ----------
-        scale : float
-            Scaling factor. Greater than one will result in an upsampled image,
-            less than one will result in a downsampled image.
-        """
-
-        self.rescaling_factor = scale
-
-    def rescale_cube_and_psf(self,
-                             imlib: Optional[str] = 'vip-fft',
-                             interpolation: Optional[str] = 'lanczos4',
-                             keep_center: Optional[bool] = True) -> None:
-        """
-        Rescale each image in the stack by the class level scaling factor
-        set during initialization or with set_scale. A scale factor of greater
-        than one will upsample the image, a factor of less than one will downsample
-        the image. This function wraps the VIP scaling function, and uses the same
-        arguments to choose libraries and interpolation methods.
-
-        Parameters
-        ----------
-        imlib : str, optional
-            See the documentation of the ``vip_hci.preproc.frame_px_resampling``
-            function.
-        interpolation : str, optional
-            See the documentation of the ``vip_hci.preproc.frame_px_resampling``
-            function.
-        keep_center: bool, opt
-            If input dimensions are even and the star centered (i.e. on
-            dim//2, dim//2), whether to keep the star centered after scaling, i.e.
-            on (new_dim//2, new_dim//2). For a non-centered input cube, better to
-            leave it to False.
-        """
-
-        if self.rescaling_factor == 1:
-            if self.verbose:
-                print("Scale is 1, no scaling applied.")
-            return
-
-        # Resample the science cube
-        cube_px_resampling(self.cube,
-                           self.rescaling_factor,
-                           imlib=imlib,
-                           interpolation=interpolation,
-                           keep_center=keep_center,
-                           verbose=False)
-
-        self.pixscale = self.pixscale/self.rescaling_factor
-        self.fwhm = int(self.fwhm*self.rescaling_factor)
-
-        # Resample the PSF
-        if self.psf is not None:
-            self.psf = frame_px_resampling(self.psf,
-                                           self.rescaling_factor,
-                                           imlib=imlib,
-                                           interpolation=interpolation,
-                                           keep_center=keep_center,
-                                           verbose=False)
-        mask = create_boolean_circular_mask(self.psf.shape, self.fwhm)
-        self.patch_area_pixels = self.psf[mask].shape[0]
-        self.patch_width = 2*int(self.fwhm) + 3
-
-    """
-    Math Functions
-    """
-
-    def psf_model_function(self, mean: float, model: Callable,
-                           params: dict) -> np.ndarray:
-        """
-        This function is deprecated in favour of directly supplying
-        a PSF. In principle, an analytic model (ie a gaussian or moffat PSF)
-        can be used in place of a measured unsaturated PSF.
-
-        Parameters
-        ----------
-        mean : float
-            If using the psfTemplateModel function, the mean
-        model : dnc
-            numpy statistical model (need to import numpy module for this)
-        **kwargs: dict
-            additional arguments for model
-
-        Returns
-        -------
-        self.psf : numpy.ndarray
-            Returns the PSF template used by PACO
-        """
-
-        if self.psf:
-            return self.psf
-        if model is None:
-            print("Please input either a 2D PSF or a model function.")
-            sys.exit(1)
-        else:
-            if model.__name__ == "psfTemplateModel":
-                try:
-                    self.psf = model(mean, params)
-                    return self.psf
-                except ValueError:
-                    print("Fix template size")
-            self.psf = model(mean, params)
-            return self.psf
+        if mask is not None:
+            return self.cube[:, mask]
+        offs = disk_offsets(self.patch_radius) + np.asarray(px, dtype=int)
+        if (offs.min() < 0 or offs[:, 0].max() >= self.height or
+                offs[:, 1].max() >= self.width):
+            return np.full((self.num_frames, len(offs)), np.nan)
+        return self.cube[:, offs[:, 0], offs[:, 1]]
 
     def al(self,
            hfl: Union[list, np.ndarray],
            Cfl_inv: Union[list, np.ndarray],
            method: Optional[str] = "") -> np.ndarray:
         """
-        a_l
-        The sum of a_l is the inverse of the variance of the background at the given pixel.
-        Einsum can get slow with large tensors, and may not actually be faster.
-        If einsum is used, arguments must be numpy arrays, otherwise lists.
+        a = sum_l h_l^T C_l^-1 h_l, the sum over frames of a_l from Eq. 15 of
+        [FLA18]_ (inverse variance of the flux estimate). ``method`` is
+        unused, kept for backward compatibility.
 
         Parameters
         ----------
-        hfl : list
-            This is a list of flattened psf templates
-        Cfl_inv : list
-            This is a list of inverse covariance matrices
-        method: string
-            Can be empty or "einsum". This determines the method
-            used to do the matrix operations. "einsum" is slower for large arrays.
-
-        Returns
-        -------
-        a : numpy.ndarray
-            a_l from equation 15 of [FLA18]_.
+        hfl : array_like
+            (time, K) PSF templates on the patches.
+        Cfl_inv : array_like
+            (time, K, K) inverse covariance matrices.
         """
-        if method == "einsum":
-            d1 = np.einsum('ijk,gj', Cfl_inv, hfl)
-            return np.einsum('ml,ml', hfl, np.diagonal(d1).T)
-
-        a = np.sum(np.array([np.dot(hfl[i], np.dot(Cfl_inv[i], hfl[i]).T)
-                             for i in range(len(hfl))]), axis=0)
-        return a
+        h = np.asarray(hfl, dtype=float)
+        return np.einsum("lk,lkj,lj->", h, np.asarray(Cfl_inv), h)
 
     def bl(self, hfl: Union[list, np.ndarray],
            Cfl_inv: Union[list, np.ndarray],
@@ -512,208 +433,101 @@ class PACO:
            m_fl: Union[list, np.ndarray],
            method: Optional[str] = "") -> np.ndarray:
         """
-        b_l
-        The sum of b_l is the flux estimate at the given pixel.
-        Einsum can get slow with large tensors, and may not actually be faster.
-        If einsum is used, arguments must be numpy arrays, otherwise lists.
+        b = sum_l h_l^T C_l^-1 (r_l - m_l), the sum over frames of b_l from
+        Eq. 16 of [FLA18]_. ``method`` is unused, kept for backward
+        compatibility.
 
         Parameters
         ----------
-        hfl : numpy.ndarray
-            This is an array of flattened psf templates.
-        Cfl_inv : numpy.ndarray
-            This is an array of inverse covariance matrices.
-        r_fl : numpy.ndarray
-            This is an array of flux measurements following the predicted path.
-        m_fl : numpy.ndarray
-            This is an array of mean background statistics for each location in the path.
-        method: string
-            Can be empty or "einsum". This determines the method
-            used to do the matrix operations. "einsum" is slower for large arrays.
-
-        Returns
-        -------
-        b : numpy.ndarray
-            b_l from equation 16 of [FLA18]_.
-
+        hfl : array_like
+            (time, K) PSF templates on the patches.
+        Cfl_inv : array_like
+            (time, K, K) inverse covariance matrices.
+        r_fl : array_like
+            (time, K) observed patches along the trajectory.
+        m_fl : array_like
+            (time, K) background means of these patches.
         """
-        if method == "einsum":
-            d1 = np.einsum('ijk,gj', Cfl_inv, r_fl-m_fl)
-            return np.einsum('ml,ml', hfl, np.diagonal(d1).T)
+        h = np.asarray(hfl, dtype=float)
+        d = np.asarray(r_fl, dtype=float) - np.asarray(m_fl, dtype=float)
+        return np.einsum("lk,lkj,lj->", h, np.asarray(Cfl_inv), d)
 
-        b = np.sum(np.array([np.dot(np.dot(Cfl_inv[i], hfl[i]).T, (r_fl[i]-m_fl[i]))
-                             for i in range(len(hfl))]), axis=0)
-        return b
-
-    """
-    FluxPACO
-    """
-
+    # -------------------------------------------------------- flux / det ---
     def flux_estimate(self,
                       phi0s: np.ndarray,
                       eps: Optional[float] = 0.1,
-                      initial_est: Optional[list] = [0.0]) -> list:
+                      initial_est: Optional[list] = None,
+                      refine_position: bool = True,
+                      max_iter: int = 10,
+                      full_output: bool = False) -> tuple:
         """
-        Unbiased estimate of the flux of a source located at p0
-        The estimate of the flux is given by ahat * h, where h is the PSF template.
-        This implements algorithm 3 from [FLA18]_.
-        TODO: Further testing to ensure that the extracted contrast is actually unbiased.
-        Don't trust this estimate without checking!
+        Unbiased estimate of the flux of sources (Alg. 3 of [FLA18]_).
+
+        The background statistics are re-learned with the current source
+        model subtracted, alternately with the flux estimate, until the
+        relative change of the flux is below ``eps``. The background mean is
+        profiled out of the likelihood, which gives the fixed point of the
+        alternating scheme, and its self-subtraction is accounted for in the
+        uncertainties. Optionally, the sub-pixel position is refined at each
+        iteration (Sect. 4.1 of [FLA20]_). See
+        ``vip_hci.invprob.paco_asdi.PACOASDI.characterize``.
 
         Parameters
         ----------
         phi0s : numpy.ndarray
-            List of locations of sources to compute unbiased flux estimate in pixel units.
-            Origin is at the bottom left. Should be a list of (x,y) tuples, or a 2D numpy
-            array.
+            (x, y) locations of the sources in pixels, e.g. from
+            ``subpixel_threshold_detect``.
         eps : float
-            Precision requirement for iteration (0,1)
-        initial_est : float
-            Initial estimate of the flux at p0 in contrast units
+            Relative precision requirement of the iteration, in (0, 1).
+        initial_est : list, optional
+            Initial estimates of the fluxes, in PSF (contrast) units, e.g.
+            from the ``flux`` map. Zero by default.
+        refine_position : bool, optional
+            Whether to also refine the sub-pixel positions.
+        max_iter : int, optional
+            Maximum number of iterations.
+        full_output : bool, optional
+            Also return the ``SourceEstimate`` of each source (positions in
+            (y, x), with Cramer-Rao uncertainties).
 
         Returns
         -------
         ests : list
-            List of a-hat values for each detected source in the SNR map. This is the unbiased
-            estimate of the flux at that location. Practically, this is similar to negative PSF
-            injection. If the PSF is correctly normalized, this should be in contrast units.
+            Unbiased flux estimates, in units of the PSF (contrast units if
+            the PSF is the normalised unsaturated star). Can be negative for
+            spurious detections.
         stds : list
-            List of the estimated standard deviation on the flux estimates in contrast units.
+            Standard deviations of the flux estimates.
         norm : float
-            np.nanmax(psf) - Scaling factor for flux estimate and standard deviations.
+            Kept for backward compatibility: fluxes are already in PSF units,
+            so this is 1.
+        sources : list of SourceEstimate
+            If ``full_output``.
         """
-        print("Computing unbiased flux estimate...")
-
+        xy = np.asarray(phi0s, dtype=float).reshape(-1, 2)
+        init = None if initial_est is None else np.asarray(initial_est,
+                                                           dtype=float)
+        if self.rescaling_factor != 1 and not self._rescaled:
+            self.rescale_cube_and_psf()
+        engine = self._get_engine(self._engine.subpixel_psf
+                                  if self._engine is not None else True)
+        search = ((1.0, 0.5), (0.5, 0.25), (0.25, 0.125), (0.125, 0.05),
+                  (0.05, 0.025)) if refine_position else ()
+        sources = engine.characterize(xy[:, ::-1], smooth=False,
+                                      max_iter=max_iter, tol=eps,
+                                      search=search, sigma_radius=None,
+                                      initial_flux=init)
+        ests = [float(s.spectrum[0]) for s in sources]
+        stds = [float(np.sqrt(s.spectrum_cov[0, 0])) for s in sources]
         if self.verbose:
-            print("Initial guesses:")
-            print("Positions: ", phi0s)
-            print("Contrasts: ", initial_est)
-
-        dim = self.width/2
-        # Create arrays needed for storage
-        # Store for each image pixel, for each temporal frame an image
-        # for patches: for each time, we need to store a column of patches
-        normalised_psf, norm, fwhm = normalize_psf(self.psf,
-                                                   fwhm='fit',
-                                                   size=None,
-                                                   threshold=None,
-                                                   mask_core=None,
-                                                   model='airy',
-                                                   imlib='vip-fft',
-                                                   interpolation='lanczos4',
-                                                   force_odd=False,
-                                                   full_output=True,
-                                                   verbose=self.verbose,
-                                                   debug=False)
-
-        psf_mask = create_boolean_circular_mask(
-            normalised_psf.shape, radius=self.fwhm)
-        # The off axis PSF at each point
-        hoff = np.zeros(
-            (self.num_frames, self.num_frames, self.patch_area_pixels))
-        # Create arrays needed for storage
-        # Store for each image pixel, for each temporal frame an image
-        # for patches: for each time, we need to store a column of patches
-        # 2d selection of pixels around a given point
-        x, y = np.meshgrid(np.arange(-dim, dim), np.arange(-dim, dim))
-
-        ests = []
-        stds = []
-        for i, p0 in enumerate(phi0s):
-            p0 = (p0[1], p0[0])
-            angles_px = np.array(
-                get_rotated_pixel_coords(x, y, p0, self.angles))
-            hon = []
-            for l, ang in enumerate(angles_px):
-                # Get the column of patches at this point
-                offax = frame_shift(normalised_psf,
-                                    ang[1]-int(ang[1]),
-                                    ang[0]-int(ang[0]),
-                                    imlib='vip-fft',
-                                    interpolation='lanczos4',
-                                    border_mode='reflect')[psf_mask]
-                hoff[l, l] = offax
-                hon.append(offax)
-
-            Cinv, m, patches = self.compute_statistics(
-                np.array(angles_px).astype(int))
-            # Get Angles
-            # Ensure within image bounds
-            # Extract relevant patches and statistics
-            Cinlst = []
-            mlst = []
-            patch = []
-            for l, ang in enumerate(angles_px):
-                Cinlst.append(Cinv[int(ang[0]), int(ang[1])])
-                mlst.append(m[int(ang[0]), int(ang[1])])
-                patch.append(patches[int(ang[0]), int(ang[1]), l])
-            a = self.al(hon, Cinlst)
-            b = self.bl(hon, Cinlst, patch, mlst)
-            print(b/a)
-            # Fill patches and signal template
-
-            # Unbiased flux estimation
-            ahat = initial_est[i]
-            aprev = 1e10  # Arbitrary large value so that the loop will run
-            while np.abs(ahat - aprev) > np.abs(ahat * eps):
-                a = 0.0
-                b = 0.0
-                # the mean of a temporal column of patches at each pixel
-                m = np.zeros((self.num_frames, self.patch_area_pixels))
-                # the inverse covariance matrix at each point
-                Cinv = np.zeros(
-                    (self.num_frames, self.patch_area_pixels, self.patch_area_pixels))
-
-                # Patches here are columns in time
-                for l, ang in enumerate(angles_px):
-                    apatch = self.get_patch(ang.astype(int))
-                    m[l], Cinv[l] = self.iterate_flux_calc(
-                        ahat, apatch, hoff[l])
-                # Patches here are where the planet is expected to be
-                a = self.al(hon, Cinv)
-                b = self.bl(hon, Cinv, patch, m)
-                aprev = ahat
-                ahat = b/a
-                if self.verbose:
-                    print(f"Flux estimate: {ahat/norm}")
-            ests.append(np.abs(ahat/norm))
-            stds.append(1/np.sqrt(a)/norm)
-        print("Extracted contrasts")
-        print("-------------------")
-        for i in range(len(phi0s)):
-            print(
-                f"x: {phi0s[i][0]}, y: {phi0s[i][1]}, flux: {ests[i]}±{stds[i]}")
-        return ests, stds, norm
-
-    def iterate_flux_calc(self, est: float, patch: np.ndarray,
-                          model: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-        """
-        Compute the iterative estimates for the mean and inverse covariance.
-
-        Parameters
-        ----------
-        est : float
-            Current estimate for the magnitude of the flux
-        patch : numpy.ndarray
-            Column of patches about p0
-        model : numpy.ndarray
-            Template for PSF
-
-        Returns
-        -------
-        m : numpy.ndarray
-            Mean of background patches.
-        Cinv : numpy.ndarray
-            List of inverse covariance matrices between the patches.
-        """
-
-        if patch is None:
-            return None, None
-
-        unbiased = np.array([apatch - est*model[l]
-                            for l, apatch in enumerate(patch)])
-        m, Cinv = compute_statistics_at_pixel(unbiased)
-        return m, Cinv
+            print("Extracted contrasts")
+            print("-------------------")
+            for s, f, e in zip(sources, ests, stds):
+                print(f"x: {s.yx[1]:.2f}, y: {s.yx[0]:.2f}, "
+                      f"flux: {f:.4e} +/- {e:.1e}")
+        if full_output:
+            return ests, stds, 1.0, sources
+        return ests, stds, 1.0
 
     def subpixel_threshold_detect(self, snr_map: np.ndarray,
                                   threshold: float,
@@ -722,72 +536,65 @@ class PACO:
                                   matched_filter: Optional[bool] = False,
                                   mask: Optional[bool] = True,
                                   full_output: Optional[bool] = False,
-                                  cpu: Optional[int] = 1) -> np.ndarray:
+                                  cpu: Optional[int] = 1,
+                                  nproc: Optional[int] = None) -> np.ndarray:
         """ Wraps VIP.metrics.detection.detection, see that function for further
         documentation. Note that the output convention here is different - this
         function returns xx,yy.
-
-        Finds blobs in a 2d array. The algorithm is designed for automatically
-        finding planets in post-processed high contrast final frames. Blob can
-        be defined as a region of an image in which some properties are constant
-        or vary within a prescribed range of values. See ``Notes`` below to read
-        about the algorithm details.
 
         Parameters
         ----------
         snr_map : numpy ndarray, 2d
             Input frame.
         threshold : float
-            S/N threshold for deciding whether the blob is a detection or not. Used
-            to threshold the S/N map when ``mode`` is set to 'snrmap' or 'snrmapf'.
+            S/N threshold for deciding whether the blob is a detection or not.
         mode : {'lpeaks', 'log', 'dog', 'snrmap', 'snrmapf'}, optional
-            Sets with algorithm to use. Each algorithm yields different results. See
-            notes for the details of each method.
+            Sets with algorithm to use.
         bkg_sigma : int or float, optional
-            The number standard deviations above the clipped median for setting the
-            background level. Used when ``mode`` is either 'lpeaks', 'dog' or 'log'.
+            The number standard deviations above the clipped median for setting
+            the background level. Used when ``mode`` is either 'lpeaks', 'dog'
+            or 'log'.
         matched_filter : bool, optional
-            Whether to correlate with the psf of not. Used when ``mode`` is either
-            'lpeaks', 'dog' or 'log'.
+            Whether to correlate with the psf of not.
         mask : bool, optional
-            If True the central region (circular aperture of 2*FWHM radius) of the
-            image will be masked out.
+            If True the central region (circular aperture of 2*FWHM radius) of
+            the image will be masked out.
         full_output : bool, optional
-            Whether to output just the coordinates of blobs that fulfill the SNR
-            constraint or a table with all the blobs and the peak pixels and SNR.
-        cpu : None or int, optional
-            The number of processes for running the ``snrmap`` function.
-        verbose : bool, optional
-            Whether to print to stdout information about found blobs.
+            Whether to output just the coordinates of blobs that fulfill the
+            SNR constraint or a table with all the blobs and the peak pixels
+            and SNR.
+        cpu, nproc : int, optional
+            The number of processes for running the ``snrmap`` function
+            (``cpu`` is the legacy name).
 
         Returns
         -------
         peaks : np.ndarray
             xx,yy values of the centers of local maxima above the provided
-            threshold
+            threshold (transposed table if ``full_output``).
         """
-        peaks = detection(snr_map,
+        peaks = detection(np.nan_to_num(snr_map),
                           fwhm=self.fwhm,
-                          psf=self.psf/np.nanmax(self.psf),
+                          psf=self.psf / np.nanmax(self.psf),
                           mode=mode,
                           bkg_sigma=bkg_sigma,
                           matched_filter=matched_filter,
                           mask=mask,
                           snr_thresh=threshold,
-                          nproc=cpu,
+                          nproc=cpu if nproc is None else nproc,
                           plot=False,
                           debug=False,
                           full_output=full_output,
                           verbose=self.verbose)
         if full_output:
             return peaks.T
-        else:
-            return peaks
+        return peaks
 
     def pixel_threshold_detection(
             self, snr_map: np.ndarray, threshold: float) -> np.ndarray:
         """
-        Returns a list of the pixel coordinates of center of signals above a given threshold
+        Local maxima of the S/N map above a threshold, sorted by decreasing
+        S/N.
 
         Parameters
         ----------
@@ -799,462 +606,73 @@ class PACO:
         Returns
         -------
         locs : numpy.array
-            Array of (x,y) pixel location estimates for the location of point sources
-            above the provided threshold.
+            (n, 2) array of (x, y) pixel locations of the maxima.
         """
-
-        data_max = filters.maximum_filter(snr_map, size=self.fwhm)
-        maxima = (snr_map == data_max)
-        diff = (data_max > threshold)
-        maxima[diff == 0] = 0
-
-        labeled, _ = ndimage.label(maxima)
-        slices = ndimage.find_objects(labeled)
-        x, y = [], []
-        for dy, dx in slices:
-            x_center = (dx.start + dx.stop - 1)/2
-            x.append(x_center)
-            y_center = (dy.start + dy.stop - 1)/2
-            y.append(y_center)
-        return np.array(list(zip(x, y)))
-
-    def compute_statistics(self, phi0s: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        """
-        This function computes the mean and inverse covariance matrix for
-        each patch in the image stack in Serial. Used by FastPACO and flux
-        estimation.
-
-        Parameters
-        ----------
-        phi0s : numpy.ndarray
-            Array of pixel locations to estimate companion position
-
-        Returns
-        -------
-        Cinv : numpy.ndarray
-            Inverse covariance matrix between the the mean of each of the patches.
-            The patches are a column through the time axis of the unrotated
-            science images. Together with the mean this provides an empirical
-            estimate of the background statistics. An inv covariance matrix is provided
-            for each pixel location in ph0s.
-        m : numpy.ndarray
-            Mean of each of the background patches along the time axis, for each pixel location
-            in phi0s.
-        patch : numpy.ndarray
-            The background column for each test pixel location in phi0s.
-        """
-        if self.verbose:
-            print("Precomputing Statistics...")
-
-        # Store for each image pixel, for each temporal frame an image
-        # for patches: for each time, we need to store a column of patches
-        patch = np.zeros(
-            (self.width, self.height, self.num_frames, self.patch_area_pixels))
-
-        # the mean of a temporal column of patches centered at each pixel
-        m = np.zeros((self.height, self.width, self.patch_area_pixels))
-        # the inverse covariance matrix at each point
-        Cinv = np.zeros(
-            (self.height, self.width, self.patch_area_pixels, self.patch_area_pixels))
-
-        # *** SERIAL ***
-        # Loop over all pixels
-        # i is the same as theta_k in the PACO paper
-        for p0 in phi0s:
-            apatch = self.get_patch(p0)
-            # For some black magic reason this needs to be inverted here.
-            m[p0[1]][p0[0]], Cinv[p0[1]][p0[0]
-                                         ] = compute_statistics_at_pixel(apatch)
-            patch[p0[1]][p0[0]] = apatch
-        return Cinv, m, patch
-
-
-"""
-**************************************************
-*                                                *
-*                  Fast PACO                     *
-*                                                *
-**************************************************
-"""
+        yx = find_local_maxima(snr_map, threshold,
+                               size=max(3, int(round(self.fwhm))))
+        return yx[:, ::-1]
 
 
 class FastPACO(PACO):
     """
-    This class implements Algorithm 2 from [FLA18]_.
+    Algorithm 2 of [FLA18]_: the background statistics are learned once per
+    pixel, with the PSF model centered on the patch, and the detection terms
+    are interpolated along the trajectories. Recommended for detection.
     """
 
-    def PACOCalc(self,
-                 phi0s: np.ndarray,
-                 use_subpixel_psf_astrometry: Optional[bool] = True,
-                 cpu: Optional[int] = 1) -> None:
-        """
-        PACOCalc
-
-        This function iterates of a list of test points (phi0) and a list
-        of angles between frames to produce 'a' and b', which can be used to
-        generate a signal to noise map where SNR = b/sqrt(a) at each pixel.
-
-        Parameters
-        ----------
-        phi0s : numpy.ndarray
-            Array of (x,y) pixel locations to estimate companion position
-        use_subpixel_psf_astrometry : bool
-            If true, the PSF model for each patch is shifted to the correct
-            location as predicted by the starting location and the parallactic
-            angles, before being resampled for the patch. If false, the PSF
-            model is simply located at the center of each patch. Significantly
-            improves performance if set to False, but the SNR is reduced.
-        cpu : int
-            Number of cores to use for parallel processing
-
-        Returns
-        -------
-        a : numpy.ndarray
-            a_l from Equation 15 of [FLA18]_
-        b : numpy.ndarray
-            b_l from Equation 16 of [FLA18]_
-        """
-        npx = len(phi0s)  # Number of pixels in an image
-        dim = self.width/2
-
-        a = np.zeros(npx)  # Setup output arrays
-        b = np.zeros(npx)
-        phi0s = np.array([phi0s[:, 1], phi0s[:, 0]]).T
-
-        if cpu == 1:
-            Cinv, m, patches = self.compute_statistics(phi0s)
-        else:
-            Cinv, m, patches = self.compute_statistics_parallel(phi0s, cpu=cpu)
-        normalised_psf = normalize_psf(self.psf,
-                                       fwhm='fit',
-                                       size=None,
-                                       threshold=None,
-                                       mask_core=None,
-                                       model='airy',
-                                       imlib='vip-fft',
-                                       interpolation='lanczos4',
-                                       force_odd=False,
-                                       full_output=False,
-                                       verbose=self.verbose,
-                                       debug=False)
-        psf_mask = create_boolean_circular_mask(
-            normalised_psf.shape, radius=self.fwhm)
-
-        # Create arrays needed for storage
-        # Store for each image pixel, for each temporal frame an image
-        # for patches: for each time, we need to store a column of patches
-
-        # Currently forcing integer grid, but meshgrid takes floats as
-        # arguments...
-        x, y = np.meshgrid(np.arange(-dim, dim), np.arange(-dim, dim))
-        if self.verbose:
-            print("Running Fast PACO...")
-
-        # Loop over all pixels
-        # i is the same as theta_k in the PACO paper
-        for i, p0 in enumerate(phi0s):
-            # Get Angles
-            angles_px = get_rotated_pixel_coords(x, y, p0, self.angles)
-            # Ensure within image bounds
-            if(int(np.max(angles_px.flatten())) >= self.width or
-               int(np.min(angles_px.flatten())) < 0):
-                a[i] = np.nan
-                b[i] = np.nan
-                continue
-
-            # Extract relevant patches and statistics
-            Cinlst = []
-            mlst = []
-            hlst = []
-            patch = []
-            for l, ang in enumerate(angles_px):
-                Cinlst.append(Cinv[int(ang[0]), int(ang[1])])
-                mlst.append(m[int(ang[0]), int(ang[1])])
-                if use_subpixel_psf_astrometry:
-                    offax = frame_shift(normalised_psf,
-                                        ang[1]-int(ang[1]),
-                                        ang[0]-int(ang[0]),
-                                        imlib='vip-fft',
-                                        interpolation='lanczos4',
-                                        border_mode='reflect')[psf_mask]
-                else:
-                    offax = normalised_psf[psf_mask]
-                hlst.append(offax)
-                patch.append(patches[int(ang[0]), int(ang[1]), l])
-
-            # Calculate a and b, matrices
-            a[i] = self.al(hlst, Cinlst)
-            b[i] = self.bl(hlst, Cinlst, patch, mlst)
-        if self.verbose:
-            print("Done")
-        return a, b
-
-    def compute_statistics_parallel(self,
-                                    phi0s: np.ndarray,
-                                    cpu: int) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        """
-        This function computes the mean and inverse covariance matrix for
-        each patch in the image stack in parallel.
-
-        Parameters
-        ----------
-        phi0s : int numpy.ndarray
-            Array of pixel locations to estimate companion position
-        cpu : int
-            Number of processors to use
-
-        Returns
-        -------
-        Cinv : numpy.ndarray
-            Inverse covariance matrix between the the mean of each of the patches.
-            The patches are a column through the time axis of the unrotated
-            science images. Together with the mean this provides an empirical
-            estimate of the background statistics. An inv covariance matrix is provided
-            for each pixel location in ph0s.
-        m : numpy.ndarray
-            Mean of each of the background patches along the time axis, for each pixel location
-            in phi0s.
-        patch : numpy.ndarray
-            The background column for each test pixel location in phi0s.
-
-        """
-
-        if self.verbose:
-            print("Precomputing Statistics using %d Processes..." % cpu)
-        # the mean of a temporal column of patches at each pixel
-        m = np.zeros((self.height*self.width*self.patch_area_pixels))
-        # the inverse covariance matrix at each point
-        Cinv = np.zeros((self.height *
-                         self.width *
-                         self.patch_area_pixels *
-                         self.patch_area_pixels))
-
-        # *** Parallel Processing ***
-        p_data = pool_map(cpu, self.get_patch, iterable(phi0s))
-        patches = [p for p in p_data]
-        data = pool_map(cpu, compute_statistics_at_pixel, iterable(patches))
-        # p_pool = Pool(processes=cpu)
-        #p_data = p_pool.map(self.get_patch, phi0s, chunksize=int(npx/cpu))
-        # p_pool.close()
-        # p_pool.join()
-        # patches = [p for p in p_data]
-        # p = Pool(processes=cpu)
-        # data = p.map(compute_statistics_at_pixel, patches, chunksize=int(npx/cpu))
-        # p.close()
-        # p.join()
-        ms, cs = [], []
-        for d in data:
-            if d[0] is None or d[1] is None:
-                ms.append(np.full(self.patch_area_pixels, np.nan))
-                cs.append(np.full((self.patch_area_pixels,
-                                   self.patch_area_pixels), np.nan))
-            else:
-                ms.append(d[0])
-                cs.append(d[1])
-        ms = np.array(ms)
-        cs = np.array(cs)
-        patches = np.array(patches)
-
-        # Reshape outputs
-        patches = patches.reshape((self.width,
-                                   self.height,
-                                   self.num_frames,
-                                   self.patch_area_pixels))
-        m = ms.reshape((self.height,
-                        self.width,
-                        self.patch_area_pixels))
-        Cinv = cs.reshape((self.height,
-                           self.width,
-                           self.patch_area_pixels,
-                           self.patch_area_pixels))
-        patches = np.swapaxes(patches, 0, 1)
-        m = np.swapaxes(m, 0, 1)
-        Cinv = np.swapaxes(Cinv, 0, 1)
-
-        return Cinv, m, patches
-
-
-"""
-**************************************************
-*                                                *
-*                  Full PACO                     *
-*                                                *
-**************************************************
-"""
+    def _detection_maps(self, engine: PACOASDI, nproc: int) -> None:
+        engine.compute_statistics(nproc=nproc)
+        engine.compute_detection_maps()
+        engine._a_maps = engine._b_maps = None  # free the precomputed terms
 
 
 class FullPACO(PACO):
     """
-    Implementation of Algorithm 1 from [FLA18]_
+    Algorithm 1 of [FLA18]_: for each tested position, the background
+    statistics are learned at the nearest pixel of each frame position, and
+    the PSF model is shifted to the sub-pixel source position. Slower than
+    ``FastPACO``, but without the smoothing of the interpolation. Memory is
+    bounded by processing the field in radial bands.
     """
 
-    def PACOCalc(self,
-                 phi0s: np.ndarray,
-                 use_subpixel_psf_astrometry: Optional[bool] = True,
-                 cpu: Optional[int] = 1) -> None:
-        """
-        PACOCalc
-
-        This function iterates of a list of test points (phi0) and a list
-        of angles between frames to produce 'a' and b', which can be used to
-        generate a signal to noise map where SNR = b/sqrt(a) at each pixel.
-
-        Parameters
-        ----------
-        phi0s : numpy.ndarray
-            Array of (x,y) pixel locations to estimate companion position
-        use_subpixel_psf_astrometry : bool
-            If true, the PSF model for each patch is shifted to the correct
-            location as predicted by the starting location and the parallactic
-            angles, before being resampled for the patch. If false, the PSF
-            model is simply located at the center of each patch. Significantly
-            improves performance if set to False, but the SNR is reduced.
-        cpu : int
-            Number of cores to use for parallel processing. TODO: Not yet implemented.
-
-        Returns
-        -------
-        a : numpy.ndarray
-            a_l from Equation 15 of [FLA18]_
-        b : numpy.ndarray
-            b_l from Equation 16 of [FLA18]_
-        """
-
-        npx = len(phi0s)  # Number of pixels in an image
-        dim = self.width/2
-
-        a = np.zeros(npx)  # Setup output arrays
-        b = np.zeros(npx)
-        normalised_psf = normalize_psf(self.psf,
-                                       fwhm='fit',
-                                       size=None,
-                                       threshold=None,
-                                       mask_core=None,
-                                       model='airy',
-                                       imlib='vip-fft',
-                                       interpolation='lanczos4',
-                                       force_odd=False,
-                                       full_output=False,
-                                       verbose=self.verbose,
-                                       debug=False)
-        psf_mask = create_boolean_circular_mask(
-            normalised_psf.shape, radius=self.fwhm)
-
-        if self.verbose:
-            print("Running Full PACO...")
-
-        # Set up coordinates so 0 is at the center of the image
-        x, y = np.meshgrid(np.arange(-dim, dim), np.arange(-dim, dim))
-
-        if cpu > 1:
-            print("Multiprocessing for full PACO is not yet implemented!")
-
-        # Store intermediate results
-        patch = np.zeros(
-            (self.width, self.height, self.num_frames, self.patch_area_pixels))
-        # the mean of a temporal column of patches centered at each pixel
-        m = np.zeros((self.height, self.width, self.patch_area_pixels))
-        # the inverse covariance matrix at each point
-        Cinv = np.zeros(
-            (self.height, self.width, self.patch_area_pixels, self.patch_area_pixels))
-
-        # Loop over all pixels
-        # i is the same as theta_k in the PACO paper
-        for i, p0 in enumerate(phi0s):
-            # Get list of pixels for each rotation angle
-            angles_px = get_rotated_pixel_coords(
-                x, y, (p0[1], p0[0]), self.angles)
-
-            # Ensure within image bounds
-            if(int(np.max(angles_px.flatten())) >= self.width or
-               int(np.min(angles_px.flatten())) < 0):
-                a[i] = np.nan
-                b[i] = np.nan
-                continue
-
-            # Iterate over each temporal frame/each angle
-            # Same as iterating over phi_l
-            current_patch = []
-            mlst = []
-            h = []
-            clst = []
-            for l, ang in enumerate(angles_px):
-                # Get the column of patches at this point
-                if np.max(patch[int(ang[0]), int(ang[1])]) == 0:
-                    apatch = self.get_patch((int(ang[1]), int(ang[0])))
-                    patch[int(ang[0]), int(ang[1])] = apatch
-                    m[int(ang[0]), int(ang[1])], Cinv[int(ang[0]), int(
-                        ang[1])] = compute_statistics_at_pixel(apatch)
-                else:
-                    apatch = patch[int(ang[0]), int(ang[1])]
-                if apatch is None:
-                    continue
-                mlst.append(m[int(ang[0]), int(ang[1])])
-                clst.append(Cinv[int(ang[0]), int(ang[1])])
-
-                current_patch.append(apatch)
-                if use_subpixel_psf_astrometry:
-                    offax = frame_shift(normalised_psf,
-                                        ang[1]-int(ang[1]),
-                                        ang[0]-int(ang[0]),
-                                        imlib='vip-fft',
-                                        interpolation='lanczos4',
-                                        border_mode='reflect')[psf_mask]
-                else:
-                    offax = normalised_psf[psf_mask]
-
-                h.append(offax)
-            current_patch = np.array(current_patch)
-            patches = np.array([current_patch[l, l]
-                               for l in range(len(angles_px))])
-            h = np.array(h)
-            mlst = np.array(mlst)
-            clst = np.array(clst)
-            # Calculate a and b, matrices
-            a[i] = self.al(h, clst)
-            b[i] = self.bl(h, clst, patches, mlst)
-        if self.verbose:
-            print("Done")
-        return a, b
+    def _detection_maps(self, engine: PACOASDI, nproc: int) -> None:
+        engine.compute_detection_maps(exact=True, nproc=nproc)
 
 
-"""
-Math functions for computing patch covariance
-"""
+def _nproc(nproc: Optional[int], cpu: Optional[int]) -> int:
+    """Resolve the deprecated ``cpu`` argument."""
+    if cpu is not None:
+        warnings.warn("`cpu` is deprecated, use `nproc` instead.",
+                      DeprecationWarning, stacklevel=3)
+        return cpu
+    return _nproc_default(nproc)
 
 
+# ---------------------------------------------------------------------------
+# Legacy functions, kept for backward compatibility. The implementation used
+# by the classes is in ``vip_hci.invprob.utils_paco``.
+# ---------------------------------------------------------------------------
 def compute_statistics_at_pixel(
         patch: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
     """
-    Calculate the mean and inverse covariance within a patch
-    Reimplemented in PACO class, can probably be deleted
+    Mean and inverse shrunk covariance (Eqs. 7-12 of [FLA18]_) of a column
+    of patches.
 
     Parameters
     ----------
     patch : numpy.ndarray
-        Array of circular (flattened) patches centered on the same physical
-        pixel vertically throughout the image stack
+        (time, K) flattened patches centered on the same pixel throughout the
+        image stack.
     """
-
     if patch is None:
         return None, None
-    T = patch.shape[0]
-    #size = patch.shape[1]
-
-    # Calculate the mean of the column
-    m = np.mean(patch, axis=0)
-    # Calculate the covariance matrix
-    S = sample_covariance(patch, m, T)
-    rho = shrinkage_factor(S, T)
-    F = diagsample_covariance(S)
-    C = covariance(rho, S, F)
-    Cinv = np.linalg.inv(C)
-    return m, Cinv
+    m, Cinv, _, _ = learn_background(np.asarray(patch)[None, None])
+    return m[0, 0], Cinv[0]
 
 
 def covariance(rho: np.ndarray, S: np.ndarray, F: np.ndarray) -> np.ndarray:
     """
-    Ĉ: Shrinkage covariance matrix
+    Shrinkage covariance matrix C = (1 - rho) S + rho F, Eq. 7 of [FLA18]_.
 
     Parameters
     ----------
@@ -1264,69 +682,39 @@ def covariance(rho: np.ndarray, S: np.ndarray, F: np.ndarray) -> np.ndarray:
         Sample covariance matrix
     F : numpy.ndarray
         Diagonal of sample covariance matrix
-
-    Returns
-    -------
-    m : numpy.ndarray
-        Mean of each of the background patches along the time axis.
-    Cinv : numpy.ndarray
-        Inverse covariance matrix between the the mean of each of the patches.
-        The patches are a column through the time axis of the unrotated
-        science images. Together with the mean this provides an empirical
-        estimate of the background statistics.
     """
-
-    C = (1.0-rho)*S + rho*F
-    return C
+    return (1.0 - rho) * S + rho * F
 
 
 def sample_covariance(r: np.ndarray, m: np.ndarray,
                       T: np.ndarray) -> np.ndarray:
     """
-    Ŝ: Sample covariance matrix
+    Sample covariance matrix S = (1/T) sum_l (r_l - m)(r_l - m)^T, Eq. 8 of
+    [FLA18]_.
 
     Parameters
     ----------
     r : numpy.ndarray
-        Observed intensity at position θk and time tl
+        (T, K) observed patches.
     m : numpy.ndarray
-        Mean of all background patches at position θk
+        (K,) mean patch.
     T : int
         Number of temporal frames
-
-    Returns
-    -------
-    S : numpy.ndarray
-        Sample covariance
     """
-
-    #S = (1.0/T)*np.sum([np.outer((p-m).ravel(),(p-m).ravel().T) for p in r], axis=0)
-    S = (1.0/T)*np.sum([np.cov(np.stack((p, m)),
-                               rowvar=False, bias=False) for p in r], axis=0)
-    return S
+    d = np.asarray(r, dtype=float) - m
+    return d.T @ d / T
 
 
 def diagsample_covariance(S: np.ndarray) -> np.ndarray:
     """
-    F: Diagonal elements of the sample covariance matrix
-
-    Parameters
-    ----------
-    S : arr
-        Sample covariance matrix
-
-    Returns
-    -------
-    F : numpy.ndarray
-        Diagonal elements of the sample covariance matrix
+    F: diagonal part of the sample covariance matrix.
     """
-
     return np.diag(np.diag(S))
 
 
 def shrinkage_factor(S: np.ndarray, T: np.ndarray) -> float:
     """
-    ρ: Shrinkage factor to regularize covariant matrix
+    Shrinkage factor rho of Eq. 12 of [FLA18]_, clipped to [0, 1].
 
     Parameters
     ----------
@@ -1334,74 +722,48 @@ def shrinkage_factor(S: np.ndarray, T: np.ndarray) -> float:
         Sample covariance matrix
     T : int
         Number of temporal frames
-
-    Returns
-    -------
-    ρ : float
-        Shrinkage factor to regularize covariant matrix
     """
-
-    top = (np.trace(np.dot(S, S)) + np.trace(S)**2 -
-           2.0*np.sum(S**2.0))
-    bot = ((T+1.0)*(np.trace(np.dot(S, S)) -
-                    np.sum(np.diag(S)**2.0)))
-    p = top/bot
-    return max(min(p, 1.0), 0.0)
+    return float(_shrinkage_factor(S, T))
 
 
 def get_rotated_pixel_coords(x: np.ndarray,
                              y: np.ndarray,
                              p0: Tuple[int, int],
                              angles: np.ndarray,
-                             astro_convention: Optional[bool] = False) -> np.ndarray:
+                             astro_convention: Optional[bool] = False
+                             ) -> np.ndarray:
     """
-    For a given pixel, find the new pixel location after a rotation for each angle in angles
+    Positions in each frame of a source located at a pixel of the derotated
+    frame, following the VIP derotation convention (as
+    ``vip_hci.fm.cube_inject_companions``).
 
     Parameters
     ----------
-    x : numpy.ndarrayr
-        Grid of x components of pixel coordinates
-    y : numpy.ndarrayr
-        Grid of y components of pixel coordinates
+    x, y : numpy.ndarray
+        Coordinate grids of the frame; only their shape is used (the star is
+        at ``vip_hci.var.frame_center``).
     p0 : (int,int)
-        Initial pixel location
-    angles : numpy.ndarrayr
-        List of angles for which to compute the new pixel location
+        (row, column) of the source in the derotated frame.
+    angles : numpy.ndarray
+        Derotation angles of the frames, in degrees.
+    astro_convention : bool, optional
+        Unused, kept for backward compatibility.
+
     Returns
     -------
-    nx : numpy.ndarray
-        New array of x pixels coordinates following the rotation
-    ny : numpy.ndarray
-        New array of y pixels coordinates following the rotation
-
+    xy : numpy.ndarray
+        (n_frames, 2) array of (x, y) positions.
     """
-    # Current pixel
-    phi0 = np.array([x[int(p0[0]), int(p0[1])], y[int(p0[0]), int(p0[1])]])
-
-    # Convert to polar coordinates
-    rad, theta = cart_to_pol(
-        phi0[0], phi0[1], astro_convention=astro_convention)
-
-    # Rotate by parallactic angles
-    angles_rad = -1*angles + theta
-
-    # Rotate the polar coordinates by each frame angle
-    angles_pol = np.array([rad*np.ones_like(angles_rad), angles_rad])
-
-    # Find the new pixel coordinates after rotation
-    nx, ny = pol_to_cart(
-        angles_pol[0], angles_pol[1], astro_convention=astro_convention)
-
-    # Shift to center coordinates (central pixel is 0)
-    # TODO - use vip cx, cy arguments rather than shifting after?
-    nx += +int(x.shape[0]/2)
-    ny += +int(x.shape[0]/2)
-    return np.array([nx, ny]).T
+    center = frame_center(np.empty(np.shape(x)))
+    yx = np.array([frame_positions(p0, a, 1.0, center)[0]
+                   for a in np.atleast_1d(angles)])
+    return yx[:, ::-1]
 
 
 def create_boolean_circular_mask(shape: np.ndarray,
                                  radius: Optional[int] = 4,
-                                 center: Optional[Tuple[int, int]] = None) -> np.ndarray:
+                                 center: Optional[Tuple[int, int]] = None
+                                 ) -> np.ndarray:
     """
     Returns a 2D boolean mask given some radius and location
 
@@ -1412,24 +774,19 @@ def create_boolean_circular_mask(shape: np.ndarray,
     radius : int
         Radius of the mask in pixels
     center : (int,int)
-        Pixel coordinates denoting the center of the mask,
-        None defaults to center of shape
+        (row, column) of the center of the mask; None defaults to the
+        center of the frame (``vip_hci.var.frame_center``).
 
     Returns
     -------
     mask : numpy.ndarray
-        A boolean mask of the the same shape as the science
-        input data (provided by shape argument). The mask is 0
-        outside of a circular region located at center, with a specified radius.
+        Boolean mask of shape ``shape``, True within ``radius`` of
+        ``center``.
     """
-
-    w = shape[0]
-    h = shape[1]
+    h, w = shape[0], shape[1]
     if center is None:
-        center = [int(w/2), int(h/2)]
+        center = frame_center(np.empty((h, w)))
     if radius is None:
-        radius = min(center[0], center[1], w-center[0], h-center[1])
-    X, Y = np.ogrid[:w, :h]
-    dist2 = (X - center[0])**2 + (Y-center[1])**2
-    mask = dist2 <= radius**2
-    return mask
+        radius = min(center[0], center[1], h - center[0], w - center[1])
+    Y, X = np.ogrid[:h, :w]
+    return (Y - center[0])**2 + (X - center[1])**2 <= radius**2

@@ -68,6 +68,44 @@ def test_learn_background_plain_paco():
     assert np.allclose(Cinv[0], np.linalg.inv(C), rtol=1e-6)
 
 
+def test_learn_background_robust_converges():
+    """The float32, early-stopped fixed point of Alg. 1 of Flasseur et al.
+    (2020) matches a tightly converged float64 reference."""
+    rng = np.random.default_rng(3)
+    P, L, T, K = 5, 2, 30, len(disk_offsets(2))
+    scale = rng.uniform(0.5, 3.0, size=(P, L, T, 1))
+    r = 100 + rng.normal(size=(P, L, T, K)) * scale
+    r[0, 1, 4, 2] = np.nan   # an invalid patch
+    out = learn_background(r.astype(np.float32), robust=True)
+    ref = learn_background(r, robust=True, tol=1e-9, max_iter=500,
+                           dtype=np.float64)
+    assert np.all(out[3]) and np.isinf(out[2][0, 1, 4])
+    assert np.allclose(out[0], ref[0], rtol=1e-5)
+    assert np.allclose(out[1], ref[1], rtol=1e-2)
+    fin = np.isfinite(ref[2])
+    assert np.allclose(out[2][fin], ref[2][fin], rtol=1e-2)
+
+
+def test_constant_pixels_are_missing(asdi_dataset):
+    """A zeroed centre is treated as missing data, in every channel."""
+    ds = asdi_dataset
+    cube = ds["cube"].copy()
+    yy, xx = np.indices(cube.shape[-2:]) - cube.shape[-1] // 2
+    cube[..., np.hypot(yy, xx) < 4] = 0
+    pa = PACOASDI(cube, ds["angles"], ds["psf"], fwhm=ds["fwhm"],
+                  scale_list=ds["wl"].max() / ds["wl"])
+    p = pa.pad
+    inner = pa._padded[..., p:-p, p:-p]
+    r = np.hypot(yy, xx)
+    for ch, z in enumerate(pa.zooms):
+        assert np.all(np.isnan(inner[ch][:, r < 4 * z]))
+        assert np.all(np.isfinite(inner[ch][:, (r > 4 * z + 4) & (r < 12)]))
+    snr, _ = pa.run(radius_robust=15, step_robust=5, radius_local=8,
+                    step_local=3)
+    far = np.hypot(*(np.indices(snr.shape) - ds["yx"][:, None, None])) > 8
+    assert 0.6 < np.nanstd(snr[far]) < 1.4
+
+
 def test_trajectory_matches_injection():
     """Source positions follow vip_hci.fm.cube_inject_companions."""
     size, angles = 41, np.linspace(0, 90, 6)

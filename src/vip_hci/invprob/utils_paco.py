@@ -27,7 +27,8 @@ __all__ = ["disk_offsets",
            "trajectory_jacobian",
            "bilinear_weights",
            "sample_map",
-           "find_local_maxima"]
+           "find_local_maxima",
+           "radial_snr_scale"]
 
 from typing import Optional
 from typing import Tuple
@@ -148,23 +149,45 @@ def shrink_covariance(S: np.ndarray, n_eff) -> np.ndarray:
 
 
 def _weighted_mean(r: np.ndarray, w: np.ndarray) -> np.ndarray:
-    """Mean patch per channel, weighted over frames. r (P,L,T,K), w (P,L,T)."""
+    """Mean patch per channel, weighted over frames. r (P,L,T,K), w (P,L,T).
+    Accumulated in the precision of ``r``, which is not copied."""
     norm = w.sum(axis=2)[..., None]
-    with np.errstate(divide="ignore", invalid="ignore"):
-        m = np.einsum("plt,pltk->plk", w, r) / norm
+    with np.errstate(invalid="ignore", divide="ignore"):
+        m = np.einsum("plt,pltk->plk", w.astype(r.dtype), r) / norm
     return np.where(norm > 0, m, 0.0)
 
 
-def _shrunk_covariance(r: np.ndarray, m: np.ndarray, w: np.ndarray,
-                       valid: np.ndarray, n_valid: np.ndarray) -> np.ndarray:
-    """Weighted sample covariance (normalised by the number of valid patches)
-    followed by shrinkage with the equivalent number of patches."""
-    P, L, T, K = r.shape
+def _residuals(r: np.ndarray, w: np.ndarray, dtype, out=None
+               ) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Weighted mean m (float64) and residuals d = r - m (in ``dtype``, zero
+    for invalid patches since r and w vanish there). Low-precision data get
+    a second pass on the residuals, so that m is accurate even when the
+    mean is much larger than the noise.
+    """
+    m = _weighted_mean(r, w)
+    if out is None:
+        out = np.empty(r.shape, dtype=dtype)
+    # Subtracted in the precision of r, then cast
+    d = np.subtract(r, m[:, :, None].astype(r.dtype), out=out,
+                    casting="unsafe")
+    if r.dtype.itemsize < 8:
+        dm = _weighted_mean(d, w)
+        d -= dm[:, :, None].astype(d.dtype)
+        m = m + dm
+    d *= (w > 0)[..., None]
+    return m, d
+
+
+def _shrunk_covariance(d: np.ndarray, w: np.ndarray,
+                       n_valid: np.ndarray) -> np.ndarray:
+    """Weighted sample covariance of the residuals ``d`` (normalised by the
+    number of valid patches) followed by shrinkage with the equivalent
+    number of patches. Products in the precision of ``d``, result float64."""
+    P, L, T, K = d.shape
     # sqrt(w)-weighted residuals: S = d^T d needs a single scratch array
-    d = r - m[:, :, None]
-    d *= np.sqrt(np.where(valid, w, 0.0))[..., None]
-    d = d.reshape(P, L * T, K)
-    S = np.swapaxes(d, 1, 2) @ d
+    dw = (d * np.sqrt(w).astype(d.dtype)[..., None]).reshape(P, L * T, K)
+    S = (np.swapaxes(dw, 1, 2) @ dw).astype(float)
     S /= np.maximum(n_valid, 1)[:, None, None]
     with np.errstate(divide="ignore", invalid="ignore"):
         n_eff = w.sum(axis=(1, 2))**2 / (w**2).sum(axis=(1, 2))
@@ -180,7 +203,8 @@ def _safe_inv(C: np.ndarray, ok: np.ndarray) -> np.ndarray:
 def learn_background(patches: np.ndarray,
                      robust: bool = False,
                      tol: float = 1e-3,
-                     max_iter: int = 15
+                     max_iter: int = 50,
+                     dtype=np.float32
                      ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """
     Learn the local background model from stacks of patches, one stack per
@@ -190,8 +214,9 @@ def learn_background(patches: np.ndarray,
     mean per channel and a shrunk spatial covariance, with unit scaling
     factors. With ``robust=True`` it is Alg. 1 of [FLA20]_: patch-specific
     scaling factors sigma^2[l, t] are estimated jointly by fixed-point
-    iteration, and samples are weighted by 1/sigma^2. Pixels stop iterating
-    individually once converged.
+    iteration, and samples are weighted by 1/sigma^2. The iteration starts
+    from the non-robust model, and pixels stop iterating individually once
+    converged.
 
     Parameters
     ----------
@@ -201,9 +226,13 @@ def learn_background(patches: np.ndarray,
     robust : bool, optional
         Whether to estimate the scaling factors (Alg. 1 of [FLA20]_).
     tol : float, optional
-        Convergence threshold on the relative change of sigma.
+        Convergence threshold on the relative error of sigma, estimated from
+        the change between iterations and the contraction rate.
     max_iter : int, optional
         Maximum number of fixed-point iterations (robust mode only).
+    dtype : numpy dtype, optional
+        Precision of the residual products (the bulk of the cost). The
+        means, covariances and their inverses are always float64.
 
     Returns
     -------
@@ -219,45 +248,57 @@ def learn_background(patches: np.ndarray,
     """
     P, L, T, K = patches.shape
     valid = np.all(np.isfinite(patches), axis=-1)
-    r = np.where(valid[..., None], patches, 0.0).astype(float, copy=False)
+    r = np.where(valid[..., None], patches, 0)
+    if r.dtype.kind != "f":
+        r = r.astype(float)
     n_valid = valid.sum(axis=(1, 2))
     ok = n_valid >= 2
 
     w = valid.astype(float)
     sigma2 = np.where(valid, 1.0, np.inf)
-    m = _weighted_mean(r, w)
+    m, d = _residuals(r, w, dtype)
+    C = _shrunk_covariance(d, w, n_valid)
 
-    if not robust:
-        C = _shrunk_covariance(r, m, w, valid, n_valid)
-    else:
-        C = np.broadcast_to(np.eye(K), (P, K, K)).copy()
+    if robust:
+        # Working arrays restricted to the pixels still iterating
         active = np.flatnonzero(ok)
+        if active.size < P:
+            r, d, w = r[active], d[active], w[active]
+        prev = np.full(active.size, np.inf)
         for _ in range(max_iter):
             if active.size == 0:
                 break
-            sel = slice(None) if active.size == P else active
-            ra, va, Ca = r[sel], valid[sel], C[sel]
+            va = w > 0
+            Ca = C[active]
             # Step 1: scaling factors from the spatially whitened residuals
             trace = np.trace(Ca, axis1=1, axis2=2)
             good = trace > 0
             Ca *= (K / np.where(good, trace, 1))[:, None, None]
-            d = (ra - m[sel][:, :, None]).reshape(len(Ca), L * T, K)
-            q = np.sum((d @ _safe_inv(Ca, good)) * d, axis=-1)
-            del d
-            s2 = np.where(va, np.maximum(q.reshape(-1, L, T) / K, 1e-300),
-                          np.inf)
+            Ci = _safe_inv(Ca, good).astype(dtype)
+            dr = d.reshape(len(active), L * T, K)
+            q = np.einsum("pnk,pnk->pn", dr @ Ci, dr).astype(float)
+            q = q.reshape(-1, L, T) / K
+            floor = 1e-12 * np.max(np.where(va, q, 0), axis=(1, 2))
+            s2 = np.where(va, np.maximum(q, floor[:, None, None]), np.inf)
             with np.errstate(invalid="ignore"):
-                change = np.abs(np.sqrt(s2 / sigma2[sel]) - 1)
-            sigma2[sel] = s2
-            wa = np.where(va, 1 / s2, 0.0)
-            w[sel] = wa
-            # Step 2: weighted mean patches
-            ma = _weighted_mean(ra, wa)
-            m[sel] = ma
-            # Step 3: weighted covariance and shrinkage
-            C[sel] = _shrunk_covariance(ra, ma, wa, va, n_valid[sel])
-            converged = np.all(np.where(va, change, 0) < tol, axis=(1, 2))
-            active = active[~converged]
+                change = np.max(np.where(va, np.abs(np.sqrt(
+                    s2 / sigma2[active]) - 1), 0), axis=(1, 2))
+            sigma2[active] = s2
+            w = np.where(va, 1 / s2, 0.0)
+            # Steps 2-3: weighted mean, covariance and shrinkage
+            ma, d = _residuals(r, w, dtype, out=d)
+            m[active] = ma
+            C[active] = _shrunk_covariance(d, w, n_valid[active])
+            # Linear convergence: the distance to the fixed point is about
+            # change * c / (1 - c), with c the contraction rate
+            with np.errstate(invalid="ignore", divide="ignore"):
+                c = np.clip(np.nan_to_num(change / prev), 0, 0.99)
+            err = np.maximum(change, change * c / (1 - c))
+            prev = change
+            keep = ~(err < tol)
+            if not keep.all():
+                active, prev = active[keep], prev[keep]
+                r, d, w = r[keep], d[keep], w[keep]
 
     trace = np.trace(C, axis1=1, axis2=2)
     ok &= trace > 0
@@ -496,3 +537,56 @@ def find_local_maxima(snr: np.ndarray, threshold: float,
     yx = np.array(ndimage.center_of_mass(peaks, labels, range(1, n + 1)))
     vals = ndimage.maximum(img, labels, range(1, n + 1))
     return yx[np.argsort(vals)[::-1]]
+
+
+def radial_snr_scale(snr: np.ndarray, width: float,
+                     center: Optional[Tuple[float, float]] = None,
+                     exclude: float = 5.0, dilation: int = 3,
+                     min_samples: int = 20) -> np.ndarray:
+    """
+    Empirical calibration of a detection map (footnote 6 of [FLA18]_): the
+    robust standard deviation (1.4826 x MAD) of the S/N in concentric
+    annuli, linearly interpolated in radius. Dividing the map by it gives a
+    unit standard deviation under H0 at every separation.
+
+    Parameters
+    ----------
+    snr : numpy.ndarray
+        2D detection map (NaNs are ignored).
+    width : float
+        Width of the annuli in pixels, typically ~ 2 FWHM.
+    center : tuple, optional
+        (y, x) centre; ``frame_center`` by default.
+    exclude : float, optional
+        Pixels with |S/N| above this, dilated by ``dilation`` pixels, are
+        left out (candidate sources).
+    dilation : int, optional
+        Dilation of the excluded region, in pixels.
+    min_samples : int, optional
+        Annuli with fewer valid pixels are interpolated from their
+        neighbours.
+
+    Returns
+    -------
+    scale : numpy.ndarray
+        2D map of the standard deviation of the S/N under H0 (NaN where the
+        map is not finite).
+    """
+    cy, cx = frame_center(snr) if center is None else center
+    yy, xx = np.indices(snr.shape)
+    r = np.hypot(yy - cy, xx - cx)
+    finite = np.isfinite(snr)
+    strong = np.abs(np.where(finite, snr, 0)) > exclude
+    if dilation > 0 and strong.any():
+        strong = ndimage.binary_dilation(strong, iterations=dilation)
+    use = finite & ~strong
+    edges = np.arange(0, r[finite].max() + width, width)
+    mids, stds = [], []
+    for r0, r1 in zip(edges[:-1], edges[1:]):
+        v = snr[use & (r >= r0) & (r < r1)]
+        if v.size >= min_samples:
+            mids.append(r[use & (r >= r0) & (r < r1)].mean())
+            stds.append(1.4826 * np.median(np.abs(v - np.median(v))))
+    if not mids:
+        raise ValueError("Too few valid pixels to calibrate the S/N map.")
+    return np.where(finite, np.interp(r, mids, stds), np.nan)

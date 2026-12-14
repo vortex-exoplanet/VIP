@@ -52,6 +52,7 @@ from .utils_paco import disk_offsets
 from .utils_paco import find_local_maxima
 from .utils_paco import frame_positions
 from .utils_paco import learn_background
+from .utils_paco import radial_snr_scale
 from .utils_paco import sample_map
 from .utils_paco import shrinkage_factor as _shrinkage_factor
 
@@ -150,6 +151,7 @@ class PACO(ABC):
         self.snr = None
         self.flux = None
         self.std = None
+        self.snr_scale = None
         self._engine = None
 
         if self.verbose:
@@ -253,6 +255,7 @@ class PACO(ABC):
             interpolation: Optional[str] = 'lanczos4',
             keep_center: Optional[bool] = True,
             use_subpixel_psf_astrometry: Optional[bool] = True,
+            calibrate: Optional[bool] = False,
             cpu: Optional[int] = None) -> Tuple[np.ndarray, np.ndarray]:
         """
         Run method of the PACO class. This function wraps up the PACO
@@ -281,6 +284,16 @@ class PACO(ABC):
             position predicted by the starting location and the parallactic
             angles. If False, it is centered on the patch. Only used by
             ``FullPACO`` and ``flux_estimate``.
+        calibrate : bool, optional
+            If True, the S/N map is divided, and the ``std`` map multiplied,
+            by the robust standard deviation of the S/N in annuli of 2 FWHM
+            (``vip_hci.invprob.utils_paco.radial_snr_scale``, footnote 6 of
+            [FLA18]_), stored in ``snr_scale``. The shrinkage of the
+            covariances makes the raw S/N conservative (standard deviation
+            ~0.6-0.9 under H0 on real data), so that this calibration gives
+            a constant false alarm rate across the field for a given
+            threshold. The flux map is not affected, nor are the
+            uncertainties given by ``flux_estimate``.
         cpu : int, optional
             Deprecated alias of ``nproc``.
 
@@ -308,6 +321,15 @@ class PACO(ABC):
         self.snr = engine.snr_spectral[0]
         self.flux = engine.flux_spectral[0]
         self.std = np.sqrt(engine.var_spectral[0])
+        self.snr_scale = None
+        if calibrate:
+            self.snr_scale = radial_snr_scale(self.snr,
+                                              width=2 * engine.fwhm,
+                                              center=engine.center,
+                                              dilation=int(np.ceil(
+                                                  engine.fwhm)))
+            self.snr = self.snr / self.snr_scale
+            self.std = self.std * self.snr_scale
         return self.snr, self.flux
 
     # ---------------------------------------------------------- setters ---
@@ -459,7 +481,8 @@ class PACO(ABC):
                       initial_est: Optional[list] = None,
                       refine_position: bool = True,
                       max_iter: int = 10,
-                      full_output: bool = False) -> tuple:
+                      full_output: bool = False,
+                      nproc: Optional[int] = 1) -> tuple:
         """
         Unbiased estimate of the flux of sources (Alg. 3 of [FLA18]_).
 
@@ -489,6 +512,9 @@ class PACO(ABC):
         full_output : bool, optional
             Also return the ``SourceEstimate`` of each source (positions in
             (y, x), with Cramer-Rao uncertainties).
+        nproc : int or None, optional
+            Number of processes, over sources. If None, half of the
+            available CPUs.
 
         Returns
         -------
@@ -516,7 +542,7 @@ class PACO(ABC):
         sources = engine.characterize(xy[:, ::-1], smooth=False,
                                       max_iter=max_iter, tol=eps,
                                       search=search, sigma_radius=None,
-                                      initial_flux=init)
+                                      initial_flux=init, nproc=nproc)
         ests = [float(s.spectrum[0]) for s in sources]
         stds = [float(np.sqrt(s.spectrum_cov[0, 0])) for s in sources]
         if self.verbose:

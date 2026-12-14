@@ -128,3 +128,33 @@ def test_legacy_functions():
     patch = paco.get_patch((20, 20))
     assert patch.shape == (len(ANGLES), paco.patch_area_pixels)
     assert np.all(np.isnan(paco.get_patch((0, 0))))
+
+
+def test_calibrated_snr():
+    """The opt-in annular calibration gives a unit robust std under H0,
+    keeps the injected source detected, and leaves the flux map alone."""
+    cube, yx = make_cube(size=51, flux=25.0, rad=12)
+    paco = make_paco(P.FastPACO, cube)
+    snr0, flux0 = paco.run(nproc=1)
+    std0 = paco.std.copy()
+    snr, flux = paco.run(nproc=1, calibrate=True)
+    assert np.allclose(flux, flux0, equal_nan=True)
+    assert np.allclose(snr * paco.snr_scale, snr0, equal_nan=True)
+    assert np.allclose(paco.std, std0 * paco.snr_scale, equal_nan=True)
+    far = np.hypot(*(np.indices(snr.shape) - yx[:, None, None])) > 3 * FWHM
+    v = snr[far & np.isfinite(snr)]
+    assert abs(1.4826 * np.median(np.abs(v - np.median(v))) - 1) < 0.1
+    iy, ix = np.round(yx).astype(int)
+    assert np.nanmax(snr[iy - 1:iy + 2, ix - 1:ix + 2]) > 5
+
+
+def test_flux_estimate_parallel_matches_serial():
+    cube, yx = make_cube(size=51, flux=25.0, rad=12)
+    cube2, yx2 = make_cube(size=51, flux=25.0, rad=12, theta=200)
+    cube = cube + cube2 - make_cube(size=51)[0]   # two sources, one noise
+    paco = make_paco(P.FastPACO, cube)
+    xy = np.array([yx[::-1], yx2[::-1]]) + 0.3
+    e1, s1, _ = paco.flux_estimate(xy, eps=1e-2, nproc=1)
+    e2, s2, _ = paco.flux_estimate(xy, eps=1e-2, nproc=2)
+    assert np.allclose(e1, e2) and np.allclose(s1, s2)
+    assert all(abs(e - 25.0) < 4 * s for e, s in zip(e1, s1))

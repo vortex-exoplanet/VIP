@@ -23,7 +23,8 @@ PACO (Flasseur et al. 2018) for ADI data, with its extension PACO ASDI
 (Flasseur et al. 2020) for multi-channel (IFS+ADI) data. Rather than
 subtracting a model of the stellar PSF, PACO models the background locally
 with the statistics of small patches of pixels. It produces detection maps
-with a calibrated S/N, and unbiased estimates of the position, flux or
+in S/N units, with a statistically grounded (if somewhat conservative)
+detection threshold, and unbiased estimates of the position, flux or
 spectrum of the detected point sources.
 
 Functions for signal-to-noise ratio (S/N) estimation and S/N map generation are

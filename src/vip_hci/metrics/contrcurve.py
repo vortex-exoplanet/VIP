@@ -851,7 +851,7 @@ def throughput(
                 radvec = vector_radd[irad::fc_rad_sep]
                 cube_fc = array.copy()
                 # filling map with zeros
-                fc_map = np.zeros_like(array[0])
+                fc_map = np.zeros(array[0].shape)
                 fcy = []
                 fcx = []
                 for i in range(radvec.shape[0]):
@@ -976,7 +976,7 @@ def throughput(
                                  360, 360 // len(radvec))
                 cube_fc = array.copy()
                 # filling map with zeros
-                fc_map = np.zeros_like(array[:, 0])
+                fc_map = np.zeros(array[:, 0].shape)
                 fcy = []
                 fcx = []
                 for i in range(radvec.shape[0]):

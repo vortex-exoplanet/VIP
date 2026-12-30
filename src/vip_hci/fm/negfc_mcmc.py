@@ -869,7 +869,9 @@ def mcmc_negfc_sampling(cube, angs, psfn, initial_state, algo=pca_annulus,
                               wedge=wedge, svd_mode=svd_mode, scaling=scaling,
                               algo=algo, delta_rot=delta_rot, imlib=imlib_rot,
                               interpolation=interpolation, collapse=collapse,
-                              weights=norm_weights, algo_options=algo_options)
+                              weights=norm_weights, algo_options=algo_options,
+                              transmission=transmission,
+                              radial_gradient=radial_gradient)
 
     # Measure mu and sigma once in the annulus (instead of each MCMC step)
     if isinstance(mu_sigma, tuple):

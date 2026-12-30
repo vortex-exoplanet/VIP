@@ -267,7 +267,9 @@ def speckle_noise_uncertainty(cube, p_true, angle_range, derot_angles, algo,
                                     f_true, psfn, cube_ref=cube_ref,
                                     wedge=wedge, algo=algo,
                                     weights=norm_weights,
-                                    algo_options=algo_options)
+                                    algo_options=algo_options,
+                                    transmission=transmission,
+                                    radial_gradient=radial_gradient)
 
     res = pool_map(nproc, _estimate_speckle_one_angle, iterable(angle_range),
                    cube_pf, psfn, derot_angles, r_true, f_true, fwhm,

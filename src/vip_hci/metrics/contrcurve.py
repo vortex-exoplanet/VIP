@@ -994,7 +994,7 @@ def throughput(
                         parangles,
                         flux,
                         rad_dists=[radvec[i]],
-                        theta=thetavec[i],
+                        theta=br * angle_branch + thetavec[i],
                         verbose=False,
                         imlib=imlib,
                         interpolation=interpolation,

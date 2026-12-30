@@ -1193,7 +1193,8 @@ def noise_per_annulus(array, separation, fwhm, init_rad=None, wedge=(0, 360),
         fluxes = aperture_photometry(array, apertures)
         fluxes = np.array(fluxes["aperture_sum"])
 
-        noise_ann = np.std(fluxes)
+        # sample std, matching snr and the Student-t statistic
+        noise_ann = np.std(fluxes, ddof=min(1, len(fluxes) - 1))
         mean_ann = np.mean(fluxes)
         noise.append(noise_ann)
         res_level.append(mean_ann)

@@ -842,11 +842,12 @@ def get_mu_and_sigma(cube, angs, ncomp, annulus_width, aperture_radius, fwhm,
         crop_sz = int(2 * np.ceil(radius_int + asize + 1))
         if not crop_sz % 2:
             crop_sz += 1
+        # ``array`` is the (filtered) cube without companion
         if crop_sz < cube.shape[-2] and crop_sz < cube.shape[-1]:
             pad = int((cube.shape[-2] - crop_sz) / 2)
-            crop_cube = cube_crop_frames(cube, crop_sz, verbose=False)
+            crop_cube = cube_crop_frames(array, crop_sz, verbose=False)
         else:
-            crop_cube = cube
+            crop_cube = array
             pad = 0
         if algo == pca_annular:
             res_tmp = algo(

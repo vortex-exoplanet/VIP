@@ -1429,13 +1429,9 @@ def confidence(isamples, cfd=68.27, bins=100, gaussian_fit=False, weights=None,
         n_arg_min = int(n_arg_sort[:k+1].min())
         n_arg_max = int(n_arg_sort[:k+1].max())
 
-        if n_arg_min == 0:
-            n_arg_min += 1
-        if n_arg_max == bins:
-            n_arg_max -= 1
-
         val_max[pKey[j]] = bin_vertices[int(n_arg_sort[0])]+bins_width/2.
-        confidenceInterval[pKey[j]] = np.array([bin_vertices[n_arg_min-1],
+        # lower edge of the first bin and upper edge of the last bin
+        confidenceInterval[pKey[j]] = np.array([bin_vertices[n_arg_min],
                                                bin_vertices[n_arg_max+1]]
                                                - val_max[pKey[j]])
         if title is not None:
@@ -1444,7 +1440,7 @@ def confidence(isamples, cfd=68.27, bins=100, gaussian_fit=False, weights=None,
             else:
                 lab = pKey[j]
         if l > 1:
-            arg = (isamples[:, j] >= bin_vertices[n_arg_min - 1]) * \
+            arg = (isamples[:, j] >= bin_vertices[n_arg_min]) * \
                   (isamples[:, j] <= bin_vertices[n_arg_max + 1])
             if gaussian_fit:
                 ax0_tmp.hist(isamples[arg, j], bins=bin_vertices,
@@ -1472,7 +1468,9 @@ def confidence(isamples, cfd=68.27, bins=100, gaussian_fit=False, weights=None,
                 ax0_tmp.vlines(val_max[pKey[j]], 0, n[int(n_arg_sort[0])],
                                linestyles='dashed', color='red', label=label)
 
-                mu[j], sigma[j] = norm.fit(isamples[:, j])
+                mu[j] = np.average(isamples[:, j], weights=weights)
+                sigma[j] = np.sqrt(np.average((isamples[:, j]-mu[j])**2,
+                                              weights=weights))
                 n_fit, bins_fit = np.histogram(isamples[:, j], bins, density=1,
                                                weights=weights)
                 ax1_tmp.hist(isamples[:, j], bins, density=1, weights=weights,
@@ -1539,7 +1537,7 @@ def confidence(isamples, cfd=68.27, bins=100, gaussian_fit=False, weights=None,
                     ax0_tmp.legend()
 
         else:
-            arg = (isamples[:] >= bin_vertices[n_arg_min - 1]) * \
+            arg = (isamples[:] >= bin_vertices[n_arg_min]) * \
                 (isamples[:] <= bin_vertices[n_arg_max + 1])
             if gaussian_fit:
                 ax0_tmp.hist(isamples[arg], bins=bin_vertices,
@@ -1570,7 +1568,9 @@ def confidence(isamples, cfd=68.27, bins=100, gaussian_fit=False, weights=None,
                         tit += r" (gt: ${{{0}}}$)".format(fmt(gt[j]))
                     ax0_tmp.set_title("{0}: {1}".format(lab, tit), fontsize=10)
 
-                mu[j], sigma[j] = norm.fit(isamples[:])
+                mu[j] = np.average(isamples, weights=weights)
+                sigma[j] = np.sqrt(np.average((isamples-mu[j])**2,
+                                              weights=weights))
                 n_fit, bins_fit = np.histogram(isamples[:], bins, density=1,
                                                weights=weights)
                 ax1_tmp.hist(isamples[:], bins, density=1, weights=weights,

@@ -227,6 +227,10 @@ def frame_rotate(array, angle, imlib='vip-fft', interpolation='lanczos4',
         cy, cx = frame_center(array_prep)
     else:
         cx, cy = cxy
+        if edge_blend != '' or imlib in ['vip-fft', 'torch-fft']:
+            # account for the padding added above
+            cy += y0
+            cx += x0
         cond_imlib = imlib in ['vip-fft', 'torch-fft']
         if cond_imlib and (cy, cx) != frame_center(array_prep):
             msg = "'vip-fft' imlib does not yet allow for custom center to be "

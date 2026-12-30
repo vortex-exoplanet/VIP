@@ -385,7 +385,9 @@ def contrast_curve(
 
     # calculating the Student corrected contrast
     if student:
-        n_res_els = np.floor(rad_samp / fwhm_med * 2 * np.pi)
+        # resolution elements within the wedge (full annulus by default)
+        n_res_els = np.floor(rad_samp / fwhm_med
+                             * np.deg2rad(wedge[1] - wedge[0]))
         ss_corr = np.sqrt(1 + 1 / n_res_els)
         sigma_corr = stats.t.ppf(stats.norm.cdf(sigma), n_res_els - 1) * ss_corr
         if isinstance(starphot, float) or isinstance(starphot, int):

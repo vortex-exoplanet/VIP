@@ -902,6 +902,9 @@ def mcmc_negfc_sampling(cube, angs, psfn, initial_state, algo=pca_annulus,
     rhat = np.zeros(dim)
     stop = np.inf
 
+    # initial values of the free parameters
+    init = initial_state[2:] if force_rPA else initial_state
+
     if bounds is None:
         bounds = []
         d0 = 0
@@ -913,16 +916,15 @@ def mcmc_negfc_sampling(cube, angs, psfn, initial_state, algo=pca_annulus,
                       (initial_state[1] - dth, initial_state[1] + dth)]  # angle
             d0 = 2
         for i in range(dim-d0):
-            bounds.append((0, 5 * initial_state[d0+i]))  # flux
+            bounds.append((0, 5 * init[d0+i]))  # flux
     # size of ball of parameters for MCMC initialization
-    scal = abs(bounds[0][0]-initial_state[0])/initial_state[0]
+    scal = abs(bounds[0][0]-init[0])/init[0]
     for i in range(dim):
         for j in range(2):
-            test_scal = abs(bounds[i][j]-initial_state[i])/initial_state[i]
+            test_scal = abs(bounds[i][j]-init[i])/init[i]
             if test_scal < scal:
                 scal = test_scal
     if force_rPA:
-        init = initial_state[2:]
         if len(init) > 1:
             labels = []
             for i in range(len(init)):
@@ -930,7 +932,6 @@ def mcmc_negfc_sampling(cube, angs, psfn, initial_state, algo=pca_annulus,
         else:
             labels = [r"$f$"]
     else:
-        init = initial_state
         if len(init) > 3:
             labels = ["$r$", r"$\theta$"]
             for i in range(len(init)-2):

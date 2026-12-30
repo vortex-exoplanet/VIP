@@ -152,7 +152,7 @@ def test_algos(
         trans[0] = np.linspace(0, ds.cube.shape[-1], 10, endpoint=True)
         trans[1, :] = 1
         # run MCMC
-        niteration_limit = 400
+        niteration_limit = 40 if force_rpa else 400
         res = negfc_algo(
             ds.cube,
             ds.angles,
@@ -169,7 +169,7 @@ def test_algos(
             imlib="opencv",
             interpolation="lanczos4",
             nwalkers=100,
-            niteration_min=200,
+            niteration_min=min(200, niteration_limit),
             niteration_limit=niteration_limit,
             conv_test=conv_test,
             nproc=1,

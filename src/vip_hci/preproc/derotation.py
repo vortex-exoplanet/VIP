@@ -590,7 +590,8 @@ def rotate_fft(array, angle):
         dangle = angle % 90
         if dangle > 45:
             dangle = -(90-dangle)
-        nangle = np.rint(angle/90)
+        # not np.rint(angle/90): it rounds ties to even, e.g. 1.5 -> 2 at 135deg
+        nangle = int(np.rint((angle-dangle)/90))
         array_in = np.rot90(array_in, nangle)
     else:
         dangle = angle
@@ -673,7 +674,7 @@ def tensor_rotate_fft(tensor, angle):
         dangle = angle % 90
         if dangle > 45:
             dangle = -(90 - dangle)
-        nangle = int(np.rint(angle / 90))
+        nangle = int(np.rint((angle - dangle) / 90))
         tensor_in = torch.rot90(tensor, nangle, [1, 2])
     else:
         dangle = angle

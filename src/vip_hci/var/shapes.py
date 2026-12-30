@@ -98,18 +98,18 @@ def mask_circle(array, radius, fillwith=0, mode='in', cy=None, cx=None,
             if array.ndim == 2:
                 array_masked[ind] = fillwith
             elif array.ndim == 3:
-                array_masked[:, ind[1], ind[0]] = fillwith
+                array_masked[:, ind[0], ind[1]] = fillwith
             elif array.ndim == 4:
-                array_masked[:, :, ind[1], ind[0]] = fillwith
+                array_masked[:, :, ind[0], ind[1]] = fillwith
 
         elif mode == 'out':
             array_masked = np.full_like(array, fillwith)
             if array.ndim == 2:
                 array_masked[ind] = array[ind]
             elif array.ndim == 3:
-                array_masked[:, ind[1], ind[0]] = array[:, ind[1], ind[0]]
+                array_masked[:, ind[0], ind[1]] = array[:, ind[0], ind[1]]
             elif array.ndim == 4:
-                array_masked[:, :, ind[1], ind[0]] = array[:, :, ind[1], ind[0]]
+                array_masked[:, :, ind[0], ind[1]] = array[:, :, ind[0], ind[1]]
         return array_masked
 
 
@@ -169,18 +169,18 @@ def mask_ellipse(array, a, b, theta, fillwith=0, mode='in', cy=None, cx=None,
             if array.ndim == 2:
                 array_masked[ind] = fillwith
             elif array.ndim == 3:
-                array_masked[:, ind[1], ind[0]] = fillwith
+                array_masked[:, ind[0], ind[1]] = fillwith
             elif array.ndim == 4:
-                array_masked[:, :, ind[1], ind[0]] = fillwith
+                array_masked[:, :, ind[0], ind[1]] = fillwith
 
         elif mode == 'out':
             array_masked = np.full_like(array, fillwith)
             if array.ndim == 2:
                 array_masked[ind] = array[ind]
             elif array.ndim == 3:
-                array_masked[:, ind[1], ind[0]] = array[:, ind[1], ind[0]]
+                array_masked[:, ind[0], ind[1]] = array[:, ind[0], ind[1]]
             elif array.ndim == 4:
-                array_masked[:, :, ind[1], ind[0]] = array[:, :, ind[1], ind[0]]
+                array_masked[:, :, ind[0], ind[1]] = array[:, :, ind[0], ind[1]]
 
     return array_masked
 
@@ -552,7 +552,7 @@ def get_annulus_segments(data, inner_radius, width, nsegm=1, theta_init=0,
     masks = []
 
     for i in range(nsegm):
-        phi_start = np.deg2rad(theta_init) + (i * azimuth_coverage)
+        phi_start = np.deg2rad(theta_init) % twopi + (i * azimuth_coverage)
         phi_end = phi_start + azimuth_coverage
 
         if phi_start < twopi and phi_end > twopi:
@@ -649,7 +649,7 @@ def get_annular_wedge(data, inner_radius, width, wedge=(0, 360), mode="ind"):
     phirot = phi % twopi
     outer_radius = inner_radius + width
 
-    phi_start = np.deg2rad(wedge[0])
+    phi_start = np.deg2rad(wedge[0]) % twopi  # e.g. wedge=(-90, 90)
     phi_end = phi_start + azimuth_coverage
 
     if phi_start < twopi and phi_end > twopi:
@@ -1003,7 +1003,7 @@ def mask_roi(array, source_xy, exc_radius=4, ann_width=4, inc_radius=8,
             elif mode == 'mask':
                 return array*mask
             elif mode == 'ind':
-                return np.where(mask is True)
+                return np.where(mask)
             else:
                 raise ValueError("mode '{}' unknown!".format(mode))
         else:

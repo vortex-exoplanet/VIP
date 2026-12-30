@@ -980,8 +980,9 @@ def frame_center_radon(array, cropsize=None, hsize_ini=1., step_ini=0.1,
         hsize *= 0.75  # *max_sh
         step *= 0.75
 
-    optimy = ori_cent_y+opt_yshift  # ORI: -
-    optimx = ori_cent_x+opt_xshift  # ORI: -
+    # opt_yshift/opt_xshift are the shifts that bring the star to the center
+    optimy = ori_cent_y-opt_yshift
+    optimx = ori_cent_x-opt_xshift
 
     if verbose:
         print("Star (x,y) location: {:.2f}, {:.2f}".format(optimx, optimy))
@@ -1134,7 +1135,7 @@ def cube_recenter_radon(array, full_output=False, verbose=True, imlib='vip-fft',
         timing(start_time)
 
     if full_output:
-        return array_rec, y-cy, x-cx, dyx
+        return array_rec, cy-y, cx-x, dyx
     else:
         return array_rec
 

@@ -367,7 +367,9 @@ def compute_derot_angles_cd(
             rot2[ii] = -np.arctan2(-cd2_1[ii], cd2_2[ii])
             if rot2[ii] < 0:
                 rot2[ii] = 2 * math.pi + rot2[ii]
-        if np.floor(rot[ii]) != np.floor(rot2[ii]):
+        # difference between both angles, in [-pi, pi[
+        dif = np.mod(rot[ii] - rot2[ii] + np.pi, 2 * np.pi) - np.pi
+        if not skew and np.abs(dif) > np.deg2rad(1):
             msg = "There is more than 1deg skewness between y and x! "
             msg2 = "Please re-run the function with argument skew=True"
             raise ValueError(msg + msg2)

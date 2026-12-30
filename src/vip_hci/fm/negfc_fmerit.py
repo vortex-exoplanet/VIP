@@ -343,6 +343,15 @@ def chisquare(
     return chi
 
 
+def _crop_ref(cube_ref, crop_sz):
+    """Crop the reference cube(s) in the same way as the science cube."""
+    if cube_ref is None:
+        return None
+    if isinstance(cube_ref, np.ndarray):
+        return cube_crop_frames(cube_ref, crop_sz, verbose=False)
+    return [cube_crop_frames(ref, crop_sz, verbose=False) for ref in cube_ref]
+
+
 def get_values_optimize(
     cube,
     angs,
@@ -476,8 +485,6 @@ def get_values_optimize(
     collapse_ifs = algo_opt_copy.pop("collapse_ifs", "absmean")
     nproc = algo_opt_copy.pop("nproc", 1)
     verbose = algo_opt_copy.pop("verbose", False)
-    if algo == pca:
-        mask_rdi = algo_opt_copy.pop("mask_rdi", None)
 
     if algo == pca_annulus:
         res = pca_annulus(
@@ -512,6 +519,7 @@ def get_values_optimize(
             crop_sz += 1
         if crop_sz < cube.shape[-2] and crop_sz < cube.shape[-1]:
             pad = int((cube.shape[-2] - crop_sz) / 2)
+            cube_ref = _crop_ref(cube_ref, crop_sz)
             crop_cube = cube_crop_frames(cube, crop_sz, verbose=False)
         else:
             crop_cube = cube
@@ -635,7 +643,8 @@ def get_mu_and_sigma(cube, angs, ncomp, annulus_width, aperture_radius, fwhm,
                      cube_ref=None, wedge=None, svd_mode="lapack", scaling=None,
                      algo=pca_annulus, delta_rot=1, imlib="vip-fft",
                      interpolation="lanczos4", collapse="median", weights=None,
-                     algo_options={}, bin_spec=False, verbose=False):
+                     algo_options={}, bin_spec=False, verbose=False,
+                     transmission=None, radial_gradient=False):
     """Extract the mean and standard deviation of pixel intensities in an\
     annulus of the PCA-ADI image obtained with 'algo', in the part of a defined\
     wedge that is not overlapping with PA_pl+-delta_PA.
@@ -745,7 +754,8 @@ def get_mu_and_sigma(cube, angs, ncomp, annulus_width, aperture_radius, fwhm,
             planet_parameter = np.array([r_all, theta_all, f_guess])
         array = cube_planet_free(planet_parameter, cube, angs, psfn,
                                  imlib=imlib, interpolation=interpolation,
-                                 transmission=None)
+                                 transmission=transmission,
+                                 radial_gradient=radial_gradient)
     else:
         if verbose:
             msg = "WARNING: f_guess not provided. The companion will not be "
@@ -842,11 +852,13 @@ def get_mu_and_sigma(cube, angs, ncomp, annulus_width, aperture_radius, fwhm,
         crop_sz = int(2 * np.ceil(radius_int + asize + 1))
         if not crop_sz % 2:
             crop_sz += 1
+        # ``array`` is the (filtered) cube without companion
         if crop_sz < cube.shape[-2] and crop_sz < cube.shape[-1]:
             pad = int((cube.shape[-2] - crop_sz) / 2)
-            crop_cube = cube_crop_frames(cube, crop_sz, verbose=False)
+            cube_ref = _crop_ref(cube_ref, crop_sz)
+            crop_cube = cube_crop_frames(array, crop_sz, verbose=False)
         else:
-            crop_cube = cube
+            crop_cube = array
             pad = 0
         if algo == pca_annular:
             res_tmp = algo(
@@ -899,6 +911,7 @@ def get_mu_and_sigma(cube, angs, ncomp, annulus_width, aperture_radius, fwhm,
             pca_res_tinv = pca_annular(
                 cube=crop_cube,
                 angle_list=-angs,
+                cube_ref=cube_ref,
                 radius_int=radius_int,
                 fwhm=fwhm,
                 asize=annulus_width,

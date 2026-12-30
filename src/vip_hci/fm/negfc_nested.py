@@ -293,7 +293,7 @@ def nested_negfc_sampling(init, cube, angs, psfn, fwhm, mu_sigma=True,
         for each parameter.
         http://kbarbary.github.io/nestle/prior.html
         """
-        rmin = init[0] - w[0]
+        rmin = max(0, init[0] - w[0])
         rmax = init[0] + w[0]
         r = np.sqrt((rmax**2 - rmin**2) * x[0] + rmin**2)
 
@@ -301,7 +301,7 @@ def nested_negfc_sampling(init, cube, angs, psfn, fwhm, mu_sigma=True,
         tmax = init[1] + w[1]
         t = x[1] * (tmax - tmin) + tmin
 
-        fmin = init[2] - w[2]
+        fmin = max(0, init[2] - w[2])  # avoid sqrt of negative values
         fmax = init[2] + w[2]
         f = (x[2] * (np.sqrt(fmax) - np.sqrt(fmin)) + np.sqrt(fmin))**2
 

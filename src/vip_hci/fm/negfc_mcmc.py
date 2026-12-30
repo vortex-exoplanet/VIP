@@ -869,7 +869,9 @@ def mcmc_negfc_sampling(cube, angs, psfn, initial_state, algo=pca_annulus,
                               wedge=wedge, svd_mode=svd_mode, scaling=scaling,
                               algo=algo, delta_rot=delta_rot, imlib=imlib_rot,
                               interpolation=interpolation, collapse=collapse,
-                              weights=norm_weights, algo_options=algo_options)
+                              weights=norm_weights, algo_options=algo_options,
+                              transmission=transmission,
+                              radial_gradient=radial_gradient)
 
     # Measure mu and sigma once in the annulus (instead of each MCMC step)
     if isinstance(mu_sigma, tuple):
@@ -900,6 +902,9 @@ def mcmc_negfc_sampling(cube, angs, psfn, initial_state, algo=pca_annulus,
     rhat = np.zeros(dim)
     stop = np.inf
 
+    # initial values of the free parameters
+    init = initial_state[2:] if force_rPA else initial_state
+
     if bounds is None:
         bounds = []
         d0 = 0
@@ -911,16 +916,15 @@ def mcmc_negfc_sampling(cube, angs, psfn, initial_state, algo=pca_annulus,
                       (initial_state[1] - dth, initial_state[1] + dth)]  # angle
             d0 = 2
         for i in range(dim-d0):
-            bounds.append((0, 5 * initial_state[d0+i]))  # flux
+            bounds.append((0, 5 * init[d0+i]))  # flux
     # size of ball of parameters for MCMC initialization
-    scal = abs(bounds[0][0]-initial_state[0])/initial_state[0]
+    scal = abs(bounds[0][0]-init[0])/init[0]
     for i in range(dim):
         for j in range(2):
-            test_scal = abs(bounds[i][j]-initial_state[i])/initial_state[i]
+            test_scal = abs(bounds[i][j]-init[i])/init[i]
             if test_scal < scal:
                 scal = test_scal
     if force_rPA:
-        init = initial_state[2:]
         if len(init) > 1:
             labels = []
             for i in range(len(init)):
@@ -928,7 +932,6 @@ def mcmc_negfc_sampling(cube, angs, psfn, initial_state, algo=pca_annulus,
         else:
             labels = [r"$f$"]
     else:
-        init = initial_state
         if len(init) > 3:
             labels = ["$r$", r"$\theta$"]
             for i in range(len(init)-2):
@@ -1426,13 +1429,9 @@ def confidence(isamples, cfd=68.27, bins=100, gaussian_fit=False, weights=None,
         n_arg_min = int(n_arg_sort[:k+1].min())
         n_arg_max = int(n_arg_sort[:k+1].max())
 
-        if n_arg_min == 0:
-            n_arg_min += 1
-        if n_arg_max == bins:
-            n_arg_max -= 1
-
         val_max[pKey[j]] = bin_vertices[int(n_arg_sort[0])]+bins_width/2.
-        confidenceInterval[pKey[j]] = np.array([bin_vertices[n_arg_min-1],
+        # lower edge of the first bin and upper edge of the last bin
+        confidenceInterval[pKey[j]] = np.array([bin_vertices[n_arg_min],
                                                bin_vertices[n_arg_max+1]]
                                                - val_max[pKey[j]])
         if title is not None:
@@ -1441,7 +1440,7 @@ def confidence(isamples, cfd=68.27, bins=100, gaussian_fit=False, weights=None,
             else:
                 lab = pKey[j]
         if l > 1:
-            arg = (isamples[:, j] >= bin_vertices[n_arg_min - 1]) * \
+            arg = (isamples[:, j] >= bin_vertices[n_arg_min]) * \
                   (isamples[:, j] <= bin_vertices[n_arg_max + 1])
             if gaussian_fit:
                 ax0_tmp.hist(isamples[arg, j], bins=bin_vertices,
@@ -1469,7 +1468,9 @@ def confidence(isamples, cfd=68.27, bins=100, gaussian_fit=False, weights=None,
                 ax0_tmp.vlines(val_max[pKey[j]], 0, n[int(n_arg_sort[0])],
                                linestyles='dashed', color='red', label=label)
 
-                mu[j], sigma[j] = norm.fit(isamples[:, j])
+                mu[j] = np.average(isamples[:, j], weights=weights)
+                sigma[j] = np.sqrt(np.average((isamples[:, j]-mu[j])**2,
+                                              weights=weights))
                 n_fit, bins_fit = np.histogram(isamples[:, j], bins, density=1,
                                                weights=weights)
                 ax1_tmp.hist(isamples[:, j], bins, density=1, weights=weights,
@@ -1536,7 +1537,7 @@ def confidence(isamples, cfd=68.27, bins=100, gaussian_fit=False, weights=None,
                     ax0_tmp.legend()
 
         else:
-            arg = (isamples[:] >= bin_vertices[n_arg_min - 1]) * \
+            arg = (isamples[:] >= bin_vertices[n_arg_min]) * \
                 (isamples[:] <= bin_vertices[n_arg_max + 1])
             if gaussian_fit:
                 ax0_tmp.hist(isamples[arg], bins=bin_vertices,
@@ -1567,7 +1568,9 @@ def confidence(isamples, cfd=68.27, bins=100, gaussian_fit=False, weights=None,
                         tit += r" (gt: ${{{0}}}$)".format(fmt(gt[j]))
                     ax0_tmp.set_title("{0}: {1}".format(lab, tit), fontsize=10)
 
-                mu[j], sigma[j] = norm.fit(isamples[:])
+                mu[j] = np.average(isamples, weights=weights)
+                sigma[j] = np.sqrt(np.average((isamples-mu[j])**2,
+                                              weights=weights))
                 n_fit, bins_fit = np.histogram(isamples[:], bins, density=1,
                                                weights=weights)
                 ax1_tmp.hist(isamples[:], bins, density=1, weights=weights,

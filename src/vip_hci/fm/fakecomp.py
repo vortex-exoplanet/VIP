@@ -897,6 +897,8 @@ def cube_planet_free(planet_parameter, cube, angs, psfn, imlib='vip-fft',
         if cube.ndim == 4:
             for j in range(cube.shape[0]):
                 flevel = -planet_parameter[i, 2, j]
+                if weights is not None:
+                    flevel = flevel*np.asarray(weights)
                 r = planet_parameter[i, 0, j]
                 theta = planet_parameter[i, 1, j]
                 cpf[j] = cube_inject_companions(cube_temp[j], psfn[j], angs,

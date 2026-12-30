@@ -246,7 +246,8 @@ def speckle_noise_uncertainty(cube, p_true, angle_range, derot_angles, algo,
     cube_pf = cube_planet_free(planet_parameter, cube, derot_angles, psfn,
                                imlib=imlib, interpolation=interpolation,
                                transmission=transmission,
-                               radial_gradient=radial_gradient)
+                               radial_gradient=radial_gradient,
+                               weights=weights)
 
     # Measure mu and sigma once in the annulus (instead of each MCMC step)
     if isinstance(mu_sigma, tuple):
@@ -256,9 +257,9 @@ def speckle_noise_uncertainty(cube, p_true, angle_range, derot_angles, algo,
         ncomp = algo_options.get('ncomp', 1)
         annulus_width = algo_options.get('annulus_width', int(fwhm))
         if weights is not None:
-            if not len(weights) == cube.shape[0]:
+            if not len(weights) == cube.shape[-3]:
                 raise TypeError(
-                    "Weights should have same length as cube axis 0")
+                    "Weights should have same length as temporal cube axis")
             norm_weights = weights/np.sum(weights)
         else:
             norm_weights = weights
@@ -267,7 +268,9 @@ def speckle_noise_uncertainty(cube, p_true, angle_range, derot_angles, algo,
                                     f_true, psfn, cube_ref=cube_ref,
                                     wedge=wedge, algo=algo,
                                     weights=norm_weights,
-                                    algo_options=algo_options)
+                                    algo_options=algo_options,
+                                    transmission=transmission,
+                                    radial_gradient=radial_gradient)
 
     res = pool_map(nproc, _estimate_speckle_one_angle, iterable(angle_range),
                    cube_pf, psfn, derot_angles, r_true, f_true, fwhm,
@@ -373,7 +376,12 @@ def _estimate_speckle_one_angle(angle, cube_pf, psfn, angs, r_true, f_true,
     if verbose:
         print('Process is running for angle: {:.2f}'.format(angle))
 
-    cube_fc = cube_inject_companions(cube_pf, psfn, angs, flevel=f_true,
+    flevel = f_true
+    if weights is not None:  # same temporal variations as in the model cube
+        flevel = np.outer(f_true, weights) if cube_pf.ndim == 4 \
+            else f_true*np.asarray(weights)
+
+    cube_fc = cube_inject_companions(cube_pf, psfn, angs, flevel=flevel,
                                      rad_dists=[r_true], n_branches=1,
                                      theta=angle, transmission=transmission,
                                      radial_gradient=radial_gradient,

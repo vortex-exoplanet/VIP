@@ -234,7 +234,9 @@ def contrast_curve(
         fc_rad_sep=fc_rad_sep,
         wedge=wedge,
         fc_snr=fc_snr,
-        noise_sep=noise_sep,
+        # companions are only injected with a finer radial sampling than 1 FWHM
+        # if the throughput is not interpolated afterwards
+        noise_sep=noise_sep if interp_order is None else None,
         full_output=True,
         verbose=verbose_thru,
         algo_class=algo_class,
@@ -813,10 +815,15 @@ def throughput(
     else:
         noise_noscal = noise.copy()
 
-    vector_radd = vector_radd[inner_rad - 1:]
-    noise = noise[inner_rad - 1:]
-    res_level = res_level[inner_rad - 1:]
-    noise_noscal = noise_noscal[inner_rad - 1:]
+    # inner_rad and fc_rad_sep are in FWHM, while the annuli are sampled every
+    # ``sep`` pixels: convert both to a number of annuli
+    idx_in = int(round((inner_rad - 1) * fwhm_med / sep))
+    vector_radd = vector_radd[idx_in:]
+    noise = noise[idx_in:]
+    res_level = res_level[idx_in:]
+    noise_noscal = noise_noscal[idx_in:]
+    fc_rad_sep = int(np.ceil(round(fc_rad_sep * fwhm_med / sep, 6)))
+    fc_rad_sep = max(1, min(fc_rad_sep, len(vector_radd)))
     if verbose:
         print("Measured annulus-wise noise in resulting frame")
         timing(start_time)

@@ -771,7 +771,7 @@ def throughput(
         if "fwhm" in argl:
             frame_nofc = algo(cube=array, angle_list=parangles, fwhm=fwhm_med,
                               verbose=False, **algo_dict)
-            if algo_dict.pop("scaling", None):
+            if algo_dict.get("scaling", None):
                 new_algo_dict = algo_dict.copy()
                 new_algo_dict["scaling"] = None
                 frame_nofc_noscal = algo(cube=array, angle_list=parangles,
@@ -782,7 +782,7 @@ def throughput(
         else:
             frame_nofc = algo(cube=array, angle_list=parangles, verbose=False,
                               **algo_dict)
-            if algo_dict.pop("scaling", None):
+            if algo_dict.get("scaling", None):
                 new_algo_dict = algo_dict.copy()
                 new_algo_dict["scaling"] = None
                 frame_nofc_noscal = algo(cube=array, angle_list=parangles,

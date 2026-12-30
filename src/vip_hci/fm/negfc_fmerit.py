@@ -343,6 +343,15 @@ def chisquare(
     return chi
 
 
+def _crop_ref(cube_ref, crop_sz):
+    """Crop the reference cube(s) in the same way as the science cube."""
+    if cube_ref is None:
+        return None
+    if isinstance(cube_ref, np.ndarray):
+        return cube_crop_frames(cube_ref, crop_sz, verbose=False)
+    return [cube_crop_frames(ref, crop_sz, verbose=False) for ref in cube_ref]
+
+
 def get_values_optimize(
     cube,
     angs,
@@ -512,6 +521,7 @@ def get_values_optimize(
             crop_sz += 1
         if crop_sz < cube.shape[-2] and crop_sz < cube.shape[-1]:
             pad = int((cube.shape[-2] - crop_sz) / 2)
+            cube_ref = _crop_ref(cube_ref, crop_sz)
             crop_cube = cube_crop_frames(cube, crop_sz, verbose=False)
         else:
             crop_cube = cube
@@ -845,6 +855,7 @@ def get_mu_and_sigma(cube, angs, ncomp, annulus_width, aperture_radius, fwhm,
         # ``array`` is the (filtered) cube without companion
         if crop_sz < cube.shape[-2] and crop_sz < cube.shape[-1]:
             pad = int((cube.shape[-2] - crop_sz) / 2)
+            cube_ref = _crop_ref(cube_ref, crop_sz)
             crop_cube = cube_crop_frames(array, crop_sz, verbose=False)
         else:
             crop_cube = array
@@ -900,6 +911,7 @@ def get_mu_and_sigma(cube, angs, ncomp, annulus_width, aperture_radius, fwhm,
             pca_res_tinv = pca_annular(
                 cube=crop_cube,
                 angle_list=-angs,
+                cube_ref=cube_ref,
                 radius_int=radius_int,
                 fwhm=fwhm,
                 asize=annulus_width,

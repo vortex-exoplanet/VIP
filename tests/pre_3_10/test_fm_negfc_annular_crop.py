@@ -1,7 +1,8 @@
-"""Regression tests for annular NEGFC cropping."""
+"""Regression tests for annular NEGFC cropping of science and ref cubes."""
 import numpy as np
 import pytest
 from vip_hci.fm import negfc_fmerit as nf
+from vip_hci.preproc import cube_crop_frames
 from vip_hci.psfsub import pca, pca_annular, pca_annulus
 
 
@@ -47,3 +48,35 @@ def test_companion_removed_before_noise_estimate(algo):
         empty, *args, f_guess=1e-9, psfn=psf, algo=algo, delta_rot=0.5
     )
     np.testing.assert_allclose(sigma, ref, rtol=0.1)
+
+
+def test_reference_cube_cropped_like_science_cube():
+    rng = np.random.default_rng(0)
+    # static speckle pattern shared by the science and reference cubes
+    speckles = rng.normal(0, 100, (61, 61))
+    cube = speckles + rng.normal(0, 1, (12, 61, 61))
+    ref = speckles + rng.normal(0, 1, (20, 61, 61))
+    kw = dict(algo=pca_annular, delta_rot=0.5)
+    angs = np.linspace(0, 80, 12)
+    _, res = nf.get_values_optimize(
+        cube, angs, 1, 6, 1.5, 4, 14, 60,
+        cube_ref=ref, full_output=True, **kw
+    )
+    # reference: science and reference cubes both cropped beforehand
+    exp = pca_annular(
+        cube_crop_frames(cube, 37),
+        angs,
+        cube_ref=cube_crop_frames(ref, 37),
+        radius_int=11,
+        fwhm=4,
+        asize=6,
+        delta_rot=0.5,
+        ncomp=1,
+        verbose=False,
+    )
+    np.testing.assert_allclose(res[12:49, 12:49], exp, atol=1e-6)
+    _, sigma = nf.get_mu_and_sigma(
+        cube, angs, 1, 6, 1.5, 4, 14, 60,
+        cube_ref=ref, wedge=(0, 360), **kw
+    )
+    assert sigma < 10

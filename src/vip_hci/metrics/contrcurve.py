@@ -284,7 +284,7 @@ def contrast_curve(
                 ntransmission[j + 1] = trans_list
             transmission = ntransmission.copy()
         if t_nz > 2:  # take the mean transmission over all wavelengths
-            ntransmission = np.zeros([2, len(trans_rad_list)])
+            ntransmission = np.zeros([2, transmission.shape[1]])
             ntransmission[0] = transmission[0]
             ntransmission[1] = np.mean(transmission[1:], axis=0)
             transmission = ntransmission.copy()
@@ -342,10 +342,9 @@ def contrast_curve(
         res_lev_samp = res_throug[2]
         thruput_interp = thruput_mean
         if transmission is not None:
-            if not transmission[1].shape == thruput_interp.shape[0]:
-                msg = "Transmiss. and throughput vectors have different length"
-                raise ValueError(msg)
-            thruput_interp *= transmission[1]
+            thruput_interp = thruput_interp * np.interp(rad_samp,
+                                                        transmission[0],
+                                                        transmission[1])
 
     rad_samp_arcsec = rad_samp * pxscale
 

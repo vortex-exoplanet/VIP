@@ -750,6 +750,7 @@ def firstguess(cube, angs, psfn, planets_xy_coord, ncomp=1, fwhm=4,
             print(msg2.format(i_planet, planets_xy_coord[i_planet, 0],
                               planets_xy_coord[i_planet, 1]))
         # Measure mu and sigma once in the annulus (instead of each MCMC step)
+        mu_sig = mu_sigma
         if isinstance(mu_sigma, tuple):
             if len(mu_sigma) != 2:
                 raise TypeError("If a tuple, mu_sigma must have 2 elements")
@@ -757,16 +758,17 @@ def firstguess(cube, angs, psfn, planets_xy_coord, ncomp=1, fwhm=4,
             xy = planets_xy_coord[i_planet]-center_xy_coord
             r0 = np.sqrt(xy[0]**2 + xy[1]**2)
             theta0 = np.mod(np.arctan2(xy[1], xy[0]) / np.pi*180, 360)
-            mu_sigma = get_mu_and_sigma(cube, angs, ncomp, annulus_width,
-                                        aperture_radius, fwhm, r0,
-                                        theta0, cube_ref=cube_ref,
-                                        wedge=wedge, svd_mode=svd_mode,
-                                        scaling=scaling, algo=algo,
-                                        delta_rot=delta_rot, imlib=imlib,
-                                        interpolation=interpolation,
-                                        collapse=collapse, weights=norm_weights,
-                                        algo_options=algo_options,
-                                        bin_spec=bin_spec)
+            # do not overwrite mu_sigma: to be estimated for each planet
+            mu_sig = get_mu_and_sigma(cube, angs, ncomp, annulus_width,
+                                      aperture_radius, fwhm, r0,
+                                      theta0, cube_ref=cube_ref,
+                                      wedge=wedge, svd_mode=svd_mode,
+                                      scaling=scaling, algo=algo,
+                                      delta_rot=delta_rot, imlib=imlib,
+                                      interpolation=interpolation,
+                                      collapse=collapse, weights=norm_weights,
+                                      algo_options=algo_options,
+                                      bin_spec=bin_spec)
 
         res_init = firstguess_from_coord(planets_xy_coord[i_planet],
                                          center_xy_coord, cube, angs,
@@ -781,7 +783,7 @@ def firstguess(cube, angs, psfn, planets_xy_coord, ncomp=1, fwhm=4,
                                          algo_options=algo_options,
                                          transmission=transmission,
                                          radial_gradient=radial_gradient,
-                                         mu_sigma=mu_sigma, weights=weights,
+                                         mu_sigma=mu_sig, weights=weights,
                                          ndet=ndet, bin_spec=bin_spec,
                                          plot=plot, verbose=verbose, save=save)
 
@@ -820,7 +822,7 @@ def firstguess(cube, angs, psfn, planets_xy_coord, ncomp=1, fwhm=4,
                                      algo_options=algo_options,
                                      transmission=transmission,
                                      radial_gradient=radial_gradient,
-                                     mu_sigma=mu_sigma, weights=weights,
+                                     mu_sigma=mu_sig, weights=weights,
                                      force_rPA=force_rPA, ndet=ndet,
                                      bin_spec=bin_spec, options=simplex_options,
                                      verbose=False)
@@ -856,8 +858,10 @@ def firstguess(cube, angs, psfn, planets_xy_coord, ncomp=1, fwhm=4,
 
         if verbose:
             centy, centx = frame_center(cube[0])
-            posy = r_0 * np.sin(np.deg2rad(theta_0[i_planet])) + centy
-            posx = r_0 * np.cos(np.deg2rad(theta_0[i_planet])) + centx
+            posy = (r_0[i_planet] * np.sin(np.deg2rad(theta_0[i_planet]))
+                    + centy)
+            posx = (r_0[i_planet] * np.cos(np.deg2rad(theta_0[i_planet]))
+                    + centx)
             msg6 = 'Planet {} simplex result: (r, theta, '.format(i_planet)
             if cube.ndim == 3 or (cube.ndim == 4 and bin_spec):
                 msg6 += 'f)=({:.3f}, {:.3f}, {:.3f})'.format(r_0[i_planet],
@@ -874,8 +878,8 @@ def firstguess(cube, angs, psfn, planets_xy_coord, ncomp=1, fwhm=4,
                 msg6 += ')='
                 msg6b += ')'
                 msg6 += msg6b
-            msg6 += ' at \n          (X,Y)=({:.2f}, {:.2f})'.format(posx[0],
-                                                                    posy[0])
+            msg6 += ' at \n          (X,Y)=({:.2f}, {:.2f})'.format(posx,
+                                                                    posy)
             print(msg6)
 
     if verbose:

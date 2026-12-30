@@ -485,8 +485,6 @@ def get_values_optimize(
     collapse_ifs = algo_opt_copy.pop("collapse_ifs", "absmean")
     nproc = algo_opt_copy.pop("nproc", 1)
     verbose = algo_opt_copy.pop("verbose", False)
-    if algo == pca:
-        mask_rdi = algo_opt_copy.pop("mask_rdi", None)
 
     if algo == pca_annulus:
         res = pca_annulus(

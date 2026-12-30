@@ -234,7 +234,9 @@ def contrast_curve(
         fc_rad_sep=fc_rad_sep,
         wedge=wedge,
         fc_snr=fc_snr,
-        noise_sep=noise_sep,
+        # companions are only injected with a finer radial sampling than 1 FWHM
+        # if the throughput is not interpolated afterwards
+        noise_sep=noise_sep if interp_order is None else None,
         full_output=True,
         verbose=verbose_thru,
         algo_class=algo_class,
@@ -282,7 +284,7 @@ def contrast_curve(
                 ntransmission[j + 1] = trans_list
             transmission = ntransmission.copy()
         if t_nz > 2:  # take the mean transmission over all wavelengths
-            ntransmission = np.zeros([2, len(trans_rad_list)])
+            ntransmission = np.zeros([2, transmission.shape[1]])
             ntransmission[0] = transmission[0]
             ntransmission[1] = np.mean(transmission[1:], axis=0)
             transmission = ntransmission.copy()
@@ -340,10 +342,9 @@ def contrast_curve(
         res_lev_samp = res_throug[2]
         thruput_interp = thruput_mean
         if transmission is not None:
-            if not transmission[1].shape == thruput_interp.shape[0]:
-                msg = "Transmiss. and throughput vectors have different length"
-                raise ValueError(msg)
-            thruput_interp *= transmission[1]
+            thruput_interp = thruput_interp * np.interp(rad_samp,
+                                                        transmission[0],
+                                                        transmission[1])
 
     rad_samp_arcsec = rad_samp * pxscale
 
@@ -383,7 +384,9 @@ def contrast_curve(
 
     # calculating the Student corrected contrast
     if student:
-        n_res_els = np.floor(rad_samp / fwhm_med * 2 * np.pi)
+        # resolution elements within the wedge (full annulus by default)
+        n_res_els = np.floor(rad_samp / fwhm_med
+                             * np.deg2rad(wedge[1] - wedge[0]))
         ss_corr = np.sqrt(1 + 1 / n_res_els)
         sigma_corr = stats.t.ppf(stats.norm.cdf(sigma), n_res_els - 1) * ss_corr
         if isinstance(starphot, float) or isinstance(starphot, int):
@@ -769,7 +772,7 @@ def throughput(
         if "fwhm" in argl:
             frame_nofc = algo(cube=array, angle_list=parangles, fwhm=fwhm_med,
                               verbose=False, **algo_dict)
-            if algo_dict.pop("scaling", None):
+            if algo_dict.get("scaling", None):
                 new_algo_dict = algo_dict.copy()
                 new_algo_dict["scaling"] = None
                 frame_nofc_noscal = algo(cube=array, angle_list=parangles,
@@ -780,7 +783,7 @@ def throughput(
         else:
             frame_nofc = algo(cube=array, angle_list=parangles, verbose=False,
                               **algo_dict)
-            if algo_dict.pop("scaling", None):
+            if algo_dict.get("scaling", None):
                 new_algo_dict = algo_dict.copy()
                 new_algo_dict["scaling"] = None
                 frame_nofc_noscal = algo(cube=array, angle_list=parangles,
@@ -813,10 +816,15 @@ def throughput(
     else:
         noise_noscal = noise.copy()
 
-    vector_radd = vector_radd[inner_rad - 1:]
-    noise = noise[inner_rad - 1:]
-    res_level = res_level[inner_rad - 1:]
-    noise_noscal = noise_noscal[inner_rad - 1:]
+    # inner_rad and fc_rad_sep are in FWHM, while the annuli are sampled every
+    # ``sep`` pixels: convert both to a number of annuli
+    idx_in = int(round((inner_rad - 1) * fwhm_med / sep))
+    vector_radd = vector_radd[idx_in:]
+    noise = noise[idx_in:]
+    res_level = res_level[idx_in:]
+    noise_noscal = noise_noscal[idx_in:]
+    fc_rad_sep = int(np.ceil(round(fc_rad_sep * fwhm_med / sep, 6)))
+    fc_rad_sep = max(1, min(fc_rad_sep, len(vector_radd)))
     if verbose:
         print("Measured annulus-wise noise in resulting frame")
         timing(start_time)
@@ -987,7 +995,7 @@ def throughput(
                         parangles,
                         flux,
                         rad_dists=[radvec[i]],
-                        theta=thetavec[i],
+                        theta=br * angle_branch + thetavec[i],
                         verbose=False,
                         imlib=imlib,
                         interpolation=interpolation,
@@ -1185,7 +1193,8 @@ def noise_per_annulus(array, separation, fwhm, init_rad=None, wedge=(0, 360),
         fluxes = aperture_photometry(array, apertures)
         fluxes = np.array(fluxes["aperture_sum"])
 
-        noise_ann = np.std(fluxes)
+        # sample std, matching snr and the Student-t statistic
+        noise_ann = np.std(fluxes, ddof=min(1, len(fluxes) - 1))
         mean_ann = np.mean(fluxes)
         noise.append(noise_ann)
         res_level.append(mean_ann)

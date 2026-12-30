@@ -64,6 +64,7 @@ def _estimate_snr_fc(
     starphot=1,
     approximated=True,
 ):
+    algo_dict = algo_dict.copy()  # do not modify the input
     cubefc = cube_inject_companions(
         cube,
         psf,

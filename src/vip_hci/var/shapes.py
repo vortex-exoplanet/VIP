@@ -98,18 +98,18 @@ def mask_circle(array, radius, fillwith=0, mode='in', cy=None, cx=None,
             if array.ndim == 2:
                 array_masked[ind] = fillwith
             elif array.ndim == 3:
-                array_masked[:, ind[1], ind[0]] = fillwith
+                array_masked[:, ind[0], ind[1]] = fillwith
             elif array.ndim == 4:
-                array_masked[:, :, ind[1], ind[0]] = fillwith
+                array_masked[:, :, ind[0], ind[1]] = fillwith
 
         elif mode == 'out':
             array_masked = np.full_like(array, fillwith)
             if array.ndim == 2:
                 array_masked[ind] = array[ind]
             elif array.ndim == 3:
-                array_masked[:, ind[1], ind[0]] = array[:, ind[1], ind[0]]
+                array_masked[:, ind[0], ind[1]] = array[:, ind[0], ind[1]]
             elif array.ndim == 4:
-                array_masked[:, :, ind[1], ind[0]] = array[:, :, ind[1], ind[0]]
+                array_masked[:, :, ind[0], ind[1]] = array[:, :, ind[0], ind[1]]
         return array_masked
 
 
@@ -169,18 +169,18 @@ def mask_ellipse(array, a, b, theta, fillwith=0, mode='in', cy=None, cx=None,
             if array.ndim == 2:
                 array_masked[ind] = fillwith
             elif array.ndim == 3:
-                array_masked[:, ind[1], ind[0]] = fillwith
+                array_masked[:, ind[0], ind[1]] = fillwith
             elif array.ndim == 4:
-                array_masked[:, :, ind[1], ind[0]] = fillwith
+                array_masked[:, :, ind[0], ind[1]] = fillwith
 
         elif mode == 'out':
             array_masked = np.full_like(array, fillwith)
             if array.ndim == 2:
                 array_masked[ind] = array[ind]
             elif array.ndim == 3:
-                array_masked[:, ind[1], ind[0]] = array[:, ind[1], ind[0]]
+                array_masked[:, ind[0], ind[1]] = array[:, ind[0], ind[1]]
             elif array.ndim == 4:
-                array_masked[:, :, ind[1], ind[0]] = array[:, :, ind[1], ind[0]]
+                array_masked[:, :, ind[0], ind[1]] = array[:, :, ind[0], ind[1]]
 
     return array_masked
 

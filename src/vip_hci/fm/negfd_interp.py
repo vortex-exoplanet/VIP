@@ -114,7 +114,8 @@ def interpolate_model(params, grid_param_list, model_grid, interp_order=-1,
             else:
                 num = (params_tmp-sub_grid_param[nn, 0])
                 denom = (sub_grid_param[nn, 1]-sub_grid_param[nn, 0])
-            new_coords[nn, 0] = num/denom
+            # denom is 0 if the requested value is on the grid
+            new_coords[nn, 0] = num/denom if denom != 0 else 0
             if interp_order[nn] == 0:
                 new_coords[nn, 0] = round(new_coords[nn, 0])
             # if interp_order == -1:
@@ -167,13 +168,13 @@ def interpolate_model(params, grid_param_list, model_grid, interp_order=-1,
                     for xx in range(nx):
                         model[zz, yy, xx] = map_coordinates(subgrid[zz, yy, xx],
                                                             new_coords,
-                                                            order=1)
+                                                            order=1)[0]
         else:
             ny, nx = model_grid.shape[-ndim:]
             for yy in range(ny):
                 for xx in range(nx):
                     model[yy, xx] = map_coordinates(subgrid[yy, xx],
                                                     new_coords,
-                                                    order=1)
+                                                    order=1)[0]
 
         return model

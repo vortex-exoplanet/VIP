@@ -43,7 +43,7 @@ def find_nearest(array, value, output='index', constraint=None, n=1):
     array = np.asarray(array)
     if constraint is None:
         fm = np.abs(array - value)
-        idx = np.argpartition(fm, n)[:n]
+        idx = np.argsort(fm, kind="stable")[:n]
     elif 'floor' in constraint or 'ceil' in constraint:
         indices = np.arange(len(array), dtype=np.int32)
         if 'floor' in constraint:
@@ -56,7 +56,7 @@ def find_nearest(array, value, output='index', constraint=None, n=1):
         else:
             crop_indices = indices[fm > 0]
             fm = fm[fm > 0]
-        idx = np.argpartition(fm, n)[:n]
+        idx = np.argsort(fm, kind="stable")[:n]
         idx = crop_indices[idx]
         if len(idx) == 0:
             msg = "No indices match the constraint ({} w.r.t {:.2f})"
